@@ -18,6 +18,10 @@ services:
         sync: false
       - key: OPENAI_MODEL
         value: gpt-5.6-luna
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: SMART_RETAIL_LLM_PROVIDER
+        sync: false
       - key: SMART_RETAIL_API_KEYS
         sync: false
 

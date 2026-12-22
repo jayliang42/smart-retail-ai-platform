@@ -6,7 +6,6 @@ import os
 import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
-from decimal import Decimal, InvalidOperation
 from typing import Annotated, cast
 from uuid import uuid4
 
@@ -51,7 +50,6 @@ from smart_retail.copilot.agent import (
     AgentRunner,
     AgentStepLimitError,
     ModelCostRates,
-    OpenAIAgentModel,
 )
 from smart_retail.copilot.chat import ChatService, ConversationNotFoundError, ConversationStore
 from smart_retail.copilot.generators import (
@@ -59,6 +57,11 @@ from smart_retail.copilot.generators import (
     ExtractiveAnswerGenerator,
     FallbackAnswerGenerator,
     OpenAIAnswerGenerator,
+)
+from smart_retail.copilot.providers import (
+    MISSING_PROVIDER_MESSAGE,
+    agent_model_from_environment,
+    cost_rates_from_environment,
 )
 from smart_retail.copilot.service import CopilotService, GroundingError
 from smart_retail.copilot.tools import (
@@ -160,12 +163,7 @@ def _default_answer_generator() -> AnswerGenerator:
 
 
 def _default_agent_model() -> AgentModel | None:
-    if not os.getenv("OPENAI_API_KEY"):
-        return None
-    return OpenAIAgentModel(
-        model=os.getenv("OPENAI_MODEL", "gpt-5.6-luna"),
-        mission=os.getenv("SMART_RETAIL_COPILOT_MISSION"),
-    )
+    return agent_model_from_environment(os.environ)
 
 
 def _optional_principal(
@@ -178,16 +176,7 @@ def _optional_principal(
 
 
 def _default_cost_rates() -> ModelCostRates | None:
-    input_rate = os.getenv("OPENAI_INPUT_COST_PER_MILLION_USD")
-    output_rate = os.getenv("OPENAI_OUTPUT_COST_PER_MILLION_USD")
-    if input_rate is None and output_rate is None:
-        return None
-    if input_rate is None or output_rate is None:
-        raise ValueError("both OpenAI cost-rate environment variables must be configured")
-    try:
-        return ModelCostRates(Decimal(input_rate), Decimal(output_rate))
-    except InvalidOperation as error:
-        raise ValueError("OpenAI cost-rate environment variables must be decimals") from error
+    return cost_rates_from_environment(os.environ)
 
 
 RepositoryDependency = Annotated[RetailRepository, Depends(_repository)]
@@ -602,7 +591,7 @@ def create_app(
         if model is None:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="OPENAI_API_KEY is required for the live tool-calling agent",
+                detail=MISSING_PROVIDER_MESSAGE,
             )
         try:
             result = AgentRunner(

@@ -208,8 +208,8 @@ class ChatService:
             "Answering from the operating procedures only. Send X-API-Key to look up live "
             "store data, check device health or request changes."
             if principal is None and self._model is not None
-            else "Answering from the operating procedures only. Configure OPENAI_API_KEY to "
-            "let the Copilot look up live store data and request changes."
+            else "Answering from the operating procedures only. Configure OPENAI_API_KEY or "
+            "ANTHROPIC_API_KEY to let the Copilot look up live store data and request changes."
         )
         try:
             answer = CopilotService(self._repository, self._embedder, self._answer_generator).ask(

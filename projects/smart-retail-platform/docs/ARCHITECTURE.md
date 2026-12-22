@@ -19,7 +19,7 @@ flowchart LR
     Copilot --> Cache["Bounded embedding cache"]
     Cache --> Retrieval["Versioned knowledge retrieval"]
     Retrieval --> PG
-    Copilot --> LLM["OpenAI Responses structured output"]
+    Copilot --> LLM["OpenAI Responses or Claude Messages, structured output"]
     LLM --> Tools["Typed tool gateway"]
     Tools --> Repo
     Tools --> Approval["Persistent approval state machine"]
@@ -55,7 +55,7 @@ flowchart LR
 
 The local path uses Docker Compose with a pgvector-enabled PostgreSQL container. The cloud blueprint
 uses the same application image, a managed Render PostgreSQL instance, an Alembic pre-deploy gate,
-and deterministic knowledge ingestion. The API can run without an OpenAI key for retrieval and
+and deterministic knowledge ingestion. The API can run without a model key for retrieval and
 extractive cited answers; the live multi-step Agent intentionally returns 503 when no model provider
 is configured.
 

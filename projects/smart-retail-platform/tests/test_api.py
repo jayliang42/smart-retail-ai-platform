@@ -388,7 +388,8 @@ def test_copilot_answer_is_structured_and_grounded() -> None:
 
 
 def test_live_agent_reports_missing_provider_configuration(monkeypatch: MonkeyPatch) -> None:
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    for name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "SMART_RETAIL_LLM_PROVIDER"):
+        monkeypatch.delenv(name, raising=False)
     authenticator = ApiKeyAuthenticator(
         {"operator-secret": Principal("operator-1", ActorRole.OPERATOR)}
     )

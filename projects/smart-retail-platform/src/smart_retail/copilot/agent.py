@@ -398,6 +398,23 @@ class OpenAIAgentModel:
         )
 
 
+def render_initial_message(
+    question: str,
+    context: Sequence[KnowledgeSearchResult],
+    requester: str,
+) -> str:
+    """The first user turn of a run, shared by every model provider."""
+
+    rendered_context = "\n\n".join(
+        f"SOURCE {item.citation}\n{item.title} / {item.section}\n{item.content}"
+        for item in context
+    )
+    return (
+        f"REQUESTER {requester}\nQUESTION\n{question}\n\n"
+        f"RETRIEVED SOURCES\n{rendered_context}"
+    )
+
+
 class _OpenAIAgentSession:
     def __init__(
         self,
@@ -411,16 +428,9 @@ class _OpenAIAgentSession:
         requester: str,
         history: Sequence[ConversationMessage],
     ) -> None:
-        rendered_context = "\n\n".join(
-            f"SOURCE {item.citation}\n{item.title} / {item.section}\n{item.content}"
-            for item in context
-        )
         initial_message = {
             "role": "user",
-            "content": (
-                f"REQUESTER {requester}\nQUESTION\n{question}\n\n"
-                f"RETRIEVED SOURCES\n{rendered_context}"
-            ),
+            "content": render_initial_message(question, context, requester),
         }
         self._input = [
             cast(ResponseInputItemParam, {"role": message.role, "content": message.content})

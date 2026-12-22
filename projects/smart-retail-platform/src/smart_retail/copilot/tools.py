@@ -339,12 +339,12 @@ def strict_tool_schema(
     *,
     hidden_fields: frozenset[str] = frozenset(),
 ) -> dict[str, object]:
-    """Build an OpenAI strict-mode function schema from a Pydantic model.
+    """Build a strict-mode tool schema (OpenAI and Anthropic) from a Pydantic model.
 
     Strict mode requires every property to be listed in ``required`` and
     ``additionalProperties: false`` on every object; optional values must accept ``null``.
-    Only widely supported keywords are kept. Pydantic still validates the full contract
-    (lengths, ranges) when the call arrives.
+    Only keywords that both providers support are kept. Pydantic still validates the full
+    contract (lengths, ranges, patterns) when the call arrives.
     """
 
     schema = cast(dict[str, object], model.model_json_schema())
@@ -367,8 +367,11 @@ _DROPPED_KEYWORDS = frozenset(
         "maximum",
         "exclusiveMinimum",
         "exclusiveMaximum",
+        "pattern",
     }
 )
+_NAME_MAPS = frozenset({"properties", "$defs"})
+"""Keys whose values map user-chosen names to schemas; the names are never keywords."""
 
 
 def _strictify(node: object) -> object:
@@ -377,9 +380,15 @@ def _strictify(node: object) -> object:
     if not isinstance(node, dict):
         return node
     source = cast(dict[str, object], node)
-    result: dict[str, object] = {
-        key: _strictify(value) for key, value in source.items() if key not in _DROPPED_KEYWORDS
-    }
+    result: dict[str, object] = {}
+    for key, value in source.items():
+        if key in _DROPPED_KEYWORDS:
+            continue
+        if key in _NAME_MAPS and isinstance(value, dict):
+            named = cast(dict[str, object], value)
+            result[key] = {name: _strictify(schema) for name, schema in named.items()}
+        else:
+            result[key] = _strictify(value)
     if source.get("type") == "object" and "properties" in source:
         properties = cast(dict[str, object], result["properties"])
         originally_required = set(cast(list[str], source.get("required", [])))
