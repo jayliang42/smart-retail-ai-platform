@@ -165,3 +165,9 @@
 - Status: Accepted
 - Decision: The patrol reads the latest analytics run (`latest_analytics_run`) and turns the newest result for each store and SKU into a finding: stockout is P1, low stock coverage and demand spikes are P2, each with options from the Store Operations SOP. An older anomaly that the newest day no longer shows counts as resolved. `smart-retail-patrol --notify-url` posts new findings to an incoming webhook as `{"text": ...}`; a state file makes each finding go out once, and a failed post exits 3 so the scheduler sees it. `HashingEmbeddingProvider` expands Chinese text with English terms from a fixed glossary before hashing, which leaves English text and stored vectors unchanged.
 - Limitation: The glossary covers the terms in the checked-in procedures only; a multilingual embedding model is the real fix. Notifications have no retry queue beyond the next scheduled run.
+
+## ADR-024: A dependency-free browser console served by the API
+
+- Status: Accepted
+- Decision: `GET /console` serves one HTML page with a script and a stylesheet from the package (no build step, no framework, no CDN). It uses only the public API: `/copilot/chat`, `/copilot/inbox` and `/approvals/{id}/decision`. Responses carry a strict Content-Security-Policy (`script-src 'self'`, no inline script, `frame-ancestors 'none'`), and the script renders every API value with `textContent`, so model or device text can never run as HTML. The API key is kept in `sessionStorage` for that tab only.
+- Limitation: It is a console for operators and demos, not a full product UI; there is no login flow beyond the API key.

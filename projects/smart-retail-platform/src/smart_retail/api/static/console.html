@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Store Operations Copilot</title>
+  <link rel="stylesheet" href="/console/console.css">
+  <script src="/console/console.js" defer></script>
+</head>
+<body>
+  <header>
+    <h1>Store Operations Copilot</h1>
+    <form id="key-form" autocomplete="off">
+      <label for="api-key">API key</label>
+      <input id="api-key" type="password" placeholder="X-API-Key (optional for procedures)">
+      <button type="submit">Use key</button>
+      <span id="key-state" class="muted"></span>
+    </form>
+  </header>
+  <main>
+    <section id="chat" aria-label="Conversation">
+      <div class="section-head">
+        <h2>Ask</h2>
+        <button id="new-conversation" type="button" class="secondary">New conversation</button>
+      </div>
+      <ol id="messages" aria-live="polite"></ol>
+      <form id="chat-form">
+        <textarea id="chat-input" rows="2" maxlength="2000"
+          placeholder="e.g. How much whole milk does the Loop store have? / 冷柜温度过高怎么办？"></textarea>
+        <button type="submit" id="send">Send</button>
+      </form>
+    </section>
+    <aside id="inbox" aria-label="Needs you">
+      <div class="section-head">
+        <h2>Needs you</h2>
+        <button id="refresh-inbox" type="button" class="secondary">Refresh</button>
+      </div>
+      <p id="inbox-state" class="muted">Enter an API key to see patrol findings and approvals.</p>
+      <ol id="inbox-items"></ol>
+    </aside>
+  </main>
+</body>
+</html>
