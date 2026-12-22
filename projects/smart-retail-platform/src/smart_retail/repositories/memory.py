@@ -428,6 +428,14 @@ class InMemoryRetailRepository:
         with self._lock:
             return self._analytics_runs.get(run_id)
 
+    def latest_analytics_run(self) -> AnalyticsRun | None:
+        with self._lock:
+            return max(
+                self._analytics_runs.values(),
+                key=lambda run: (run.created_at, run.run_id),
+                default=None,
+            )
+
     def list_inventory_anomalies(
         self,
         run_id: str,

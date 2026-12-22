@@ -303,6 +303,8 @@ class InboxItemResponse(BaseModel):
     title: str
     detail: str
     store_id: str | None
+    device_id: str | None = None
+    sku: str | None = None
     reference: str | None
     evidence: tuple[str, ...]
     options: tuple[TriageOptionResponse, ...]

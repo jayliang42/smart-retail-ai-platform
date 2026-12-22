@@ -12,6 +12,12 @@ Rules come from the checked-in Refrigeration Unit Manual (v1):
   or a missing/impossible reading that may be a sensor fault (section "Sensor fault").
 * P2: a device in maintenance or inactive, or a sensor that has gone quiet.
 
+It also reads the latest analytics run, when there is one, and turns the newest inventory
+anomaly for each store and SKU into a finding (Store Operations SOP v1):
+
+* P1: a stockout (no units left of an item that usually sells), section "Stockout response".
+* P2: low stock coverage or a demand spike.
+
 Every finding offers at least two options, names the recommended one and says why, so a
 person can decide from the finding alone.
 """
@@ -22,6 +28,7 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from hashlib import sha256
 
+from smart_retail.analytics.anomalies import InventoryAnomalyResult
 from smart_retail.domain import Device, DeviceEventRecord, DeviceStatus, DeviceType
 from smart_retail.repositories.base import RetailRepository
 
@@ -31,6 +38,8 @@ SUSTAINED_HIGH = timedelta(minutes=15)
 STALE_AFTER = timedelta(hours=2)
 PLAUSIBLE_RANGE_C = (-40.0, 60.0)
 MANUAL = "Refrigeration Unit Manual v1"
+SOP = "Store Operations SOP v1"
+MAX_ANOMALY_ROWS = 5_000
 
 _TEMPERATURE_DEVICES = frozenset({DeviceType.TEMPERATURE_SENSOR, DeviceType.REFRIGERATION_UNIT})
 
@@ -53,7 +62,7 @@ class TriageFinding:
     finding_id: str
     priority: Priority
     store_id: str
-    device_id: str
+    device_id: str | None
     title: str
     detail: str
     evidence: tuple[str, ...]
@@ -61,6 +70,7 @@ class TriageFinding:
     options: tuple[TriageOption, ...]
     recommended: str
     reason: str
+    sku: str | None = None
 
 
 def triage_stores(
@@ -70,8 +80,12 @@ def triage_stores(
     now: datetime | None = None,
     max_stores: int = 50,
     events_per_device: int = 20,
+    include_inventory: bool = True,
 ) -> list[TriageFinding]:
-    """Return findings for one store or all stores, most urgent first."""
+    """Return findings for one store or all stores, most urgent first.
+
+    With ``include_inventory``, anomalies from the latest analytics run are included too.
+    """
 
     checked_at = now or datetime.now(UTC)
     store_ids = (
@@ -88,8 +102,51 @@ def triage_stores(
                 else []
             )
             findings.extend(assess_device(device, events, now=checked_at))
+    if include_inventory:
+        run = repository.latest_analytics_run()
+        if run is not None:
+            anomalies = repository.list_inventory_anomalies(
+                run.run_id, store_id=store_id, sku=None, limit=MAX_ANOMALY_ROWS
+            )
+            findings.extend(assess_inventory(run.run_id, anomalies))
     order = {Priority.P0: 0, Priority.P1: 1, Priority.P2: 2}
-    return sorted(findings, key=lambda item: (order[item.priority], item.store_id, item.device_id))
+    return sorted(
+        findings,
+        key=lambda item: (
+            order[item.priority],
+            item.store_id,
+            item.device_id or "",
+            item.sku or "",
+        ),
+    )
+
+
+def assess_inventory(
+    run_id: str,
+    results: Sequence[InventoryAnomalyResult],
+) -> list[TriageFinding]:
+    """Turn the newest analytics result for each store and SKU into a finding.
+
+    An anomaly on an older day that the newest day no longer shows is treated as resolved.
+    """
+
+    newest: dict[tuple[str, str], InventoryAnomalyResult] = {}
+    for result in results:
+        key = (result.store_id, result.sku)
+        current = newest.get(key)
+        if current is None or result.business_date > current.business_date:
+            newest[key] = result
+    findings: list[TriageFinding] = []
+    for result in newest.values():
+        if not result.is_anomaly:
+            continue
+        if "stockout" in result.reasons:
+            findings.append(_stockout_finding(run_id, result))
+        elif "low_stock_coverage" in result.reasons:
+            findings.append(_low_coverage_finding(run_id, result))
+        elif "demand_spike" in result.reasons:
+            findings.append(_demand_spike_finding(run_id, result))
+    return findings
 
 
 def assess_device(
@@ -311,4 +368,124 @@ def _stale_finding(device: Device, latest: DeviceEventRecord, now: datetime) -> 
         ),
         recommended="check_connectivity",
         reason="A silent sensor cannot raise a temperature alarm.",
+    )
+
+
+def _inventory_finding_id(rule: str, run_id: str, result: InventoryAnomalyResult) -> str:
+    anchor = f"{rule}\n{run_id}\n{result.store_id}\n{result.sku}\n{result.business_date}"
+    return f"finding-{sha256(anchor.encode()).hexdigest()[:16]}"
+
+
+def _inventory_evidence(run_id: str, result: InventoryAnomalyResult) -> tuple[str, ...]:
+    return (f"analytics run {run_id}", f"business date {result.business_date.isoformat()}")
+
+
+def _demand_note(result: InventoryAnomalyResult) -> str:
+    if result.trailing_demand is None:
+        return ""
+    return f" Recent demand is about {result.trailing_demand:g} units a day."
+
+
+def _stockout_finding(run_id: str, result: InventoryAnomalyResult) -> TriageFinding:
+    return TriageFinding(
+        finding_id=_inventory_finding_id("stockout", run_id, result),
+        priority=Priority.P1,
+        store_id=result.store_id,
+        device_id=None,
+        sku=result.sku,
+        title=f"{result.sku} is out of stock at {result.store_id}",
+        detail=(
+            f"Ending inventory was 0 on {result.business_date.isoformat()}."
+            + _demand_note(result)
+        ),
+        evidence=_inventory_evidence(run_id, result),
+        reference=f"{SOP} / Stockout response",
+        options=(
+            TriageOption(
+                "check_backroom",
+                "Check backroom inventory and open deliveries first",
+                "Takes store staff a few minutes; may find units without ordering.",
+            ),
+            TriageOption(
+                "replenishment_exception",
+                "Add the item to the replenishment exception queue and confirm the next delivery",
+                "Right if the backroom is empty; extra work if units were there.",
+            ),
+            TriageOption(
+                "wait",
+                "Wait for the next scheduled delivery",
+                "Lost sales until it arrives.",
+            ),
+        ),
+        recommended="check_backroom",
+        reason=(
+            "The SOP says to check backroom inventory and open deliveries before raising a "
+            "replenishment exception, and never to change the price because of a stockout."
+        ),
+    )
+
+
+def _low_coverage_finding(run_id: str, result: InventoryAnomalyResult) -> TriageFinding:
+    return TriageFinding(
+        finding_id=_inventory_finding_id("low_coverage", run_id, result),
+        priority=Priority.P2,
+        store_id=result.store_id,
+        device_id=None,
+        sku=result.sku,
+        title=f"{result.sku} at {result.store_id} may run out before the next delivery",
+        detail=(
+            f"Stock on {result.business_date.isoformat()} covers less than the usual demand."
+            + _demand_note(result)
+        ),
+        evidence=_inventory_evidence(run_id, result),
+        reference=f"{SOP} / Stockout response",
+        options=(
+            TriageOption(
+                "verify_delivery",
+                "Verify the next delivery date and quantity",
+                "One check with the replenishment team.",
+            ),
+            TriageOption(
+                "replenishment_exception",
+                "Raise a replenishment exception now",
+                "Avoids a stockout but may over-order if a delivery is already close.",
+            ),
+            TriageOption("wait", "Wait and watch tomorrow's numbers", "Risks a stockout."),
+        ),
+        recommended="verify_delivery",
+        reason="Knowing the next delivery decides whether an exception is needed at all.",
+    )
+
+
+def _demand_spike_finding(run_id: str, result: InventoryAnomalyResult) -> TriageFinding:
+    return TriageFinding(
+        finding_id=_inventory_finding_id("demand_spike", run_id, result),
+        priority=Priority.P2,
+        store_id=result.store_id,
+        device_id=None,
+        sku=result.sku,
+        title=f"Sales of {result.sku} at {result.store_id} jumped well above normal",
+        detail=(
+            f"Unusually high sales on {result.business_date.isoformat()}." + _demand_note(result)
+        ),
+        evidence=_inventory_evidence(run_id, result),
+        reference=f"{SOP} / Inventory discrepancy",
+        options=(
+            TriageOption(
+                "recount",
+                "Recount sellable units and check the receiving area",
+                "A few minutes of staff time; catches a recording error or shrink.",
+            ),
+            TriageOption(
+                "verify_delivery",
+                "Verify the next delivery covers the higher demand",
+                "Right if the demand is real, for example a local event.",
+            ),
+            TriageOption("wait", "Treat it as a one-off", "Fine if nothing else changes."),
+        ),
+        recommended="recount",
+        reason=(
+            "A sudden jump can be a recording error; the SOP asks for a recount before the "
+            "system record is trusted or changed."
+        ),
     )

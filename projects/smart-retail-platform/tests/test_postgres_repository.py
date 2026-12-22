@@ -2,7 +2,8 @@
 
 import os
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from threading import Barrier
@@ -13,6 +14,7 @@ import pytest
 from smart_retail.analytics.batch import build_inventory_intelligence_batch
 from smart_retail.analytics.data_quality import load_daily_metrics
 from smart_retail.copilot.tools import ToolGateway, ToolInvocation, ToolStatus
+from smart_retail.copilot.triage import triage_stores
 from smart_retail.domain import (
     ActorRole,
     ApprovalStatus,
@@ -249,6 +251,29 @@ def test_postgres_analytics_batch_persists_and_filters_results() -> None:
     assert fetched == batch.run
     assert len(anomalies) == 5
     assert len(forecasts) == 12
+
+
+def test_postgres_latest_analytics_run_feeds_the_inventory_patrol() -> None:
+    assert DATABASE_URL is not None
+    suffix = uuid4().hex[:12]
+    repository = PostgresRetailRepository(build_session_factory(DATABASE_URL))
+    records = load_daily_metrics(EVALUATION_DATASET).records
+    batch = build_inventory_intelligence_batch(
+        records,
+        dataset_version="inventory_anomalies_v1",
+        run_id=f"test-latest-{suffix}",
+    )
+    newest = replace(batch.run, created_at=datetime.now(UTC) + timedelta(days=1))
+
+    repository.save_analytics_run(newest, batch.anomalies, batch.forecasts)
+    findings = triage_stores(repository, include_inventory=True)
+
+    assert repository.latest_analytics_run() == newest
+    assert all(
+        f"analytics run {newest.run_id}" in finding.evidence
+        for finding in findings
+        if finding.sku is not None
+    )
 
 
 def test_postgres_knowledge_source_is_idempotent_and_searchable() -> None:

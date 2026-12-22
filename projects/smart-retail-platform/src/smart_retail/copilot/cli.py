@@ -6,7 +6,8 @@
 
 ``smart-retail-patrol`` runs the rule-based store patrol against the database and prints
 prioritised findings. Put it in cron or a scheduled job; ``--fail-on-p0`` makes it exit with
-status 2 when something urgent is found, so the scheduler can alert.
+status 2 when something urgent is found, and ``--notify-url`` (or
+``SMART_RETAIL_PATROL_WEBHOOK_URL``) posts new findings to a chat webhook.
 """
 
 import argparse
@@ -17,10 +18,12 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import asdict
+from pathlib import Path
 from typing import TextIO, cast
 
 from pydantic_core import to_jsonable_python
 
+from smart_retail.copilot.notify import NotificationError, PatrolNotifier
 from smart_retail.copilot.triage import Priority, TriageFinding, triage_stores
 
 HttpCall = Callable[[str, str, dict[str, object] | None], dict[str, object] | list[object]]
@@ -158,7 +161,7 @@ def chat_main(argv: Sequence[str] | None = None) -> int:
 
 def format_findings(findings: Sequence[TriageFinding]) -> str:
     if not findings:
-        return "No findings: every checked device looks normal."
+        return "No findings: every checked device and inventory signal looks normal."
     lines: list[str] = []
     for finding in findings:
         lines.append(f"{finding.priority.value} {finding.title}")
@@ -179,6 +182,23 @@ def patrol_main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Exit with status 2 when a P0 finding exists",
     )
+    parser.add_argument(
+        "--notify-url",
+        default=os.getenv("SMART_RETAIL_PATROL_WEBHOOK_URL"),
+        help="Chat webhook that receives new findings (default: SMART_RETAIL_PATROL_WEBHOOK_URL)",
+    )
+    parser.add_argument(
+        "--notify-min-priority",
+        choices=[priority.value for priority in Priority],
+        default=os.getenv("SMART_RETAIL_PATROL_NOTIFY_PRIORITY", Priority.P0.value),
+        help="Lowest priority that is sent to the webhook (default P0)",
+    )
+    parser.add_argument(
+        "--state-file",
+        type=Path,
+        default=os.getenv("SMART_RETAIL_PATROL_STATE_FILE"),
+        help="Remembers which findings were already sent, so each is sent once",
+    )
     args = parser.parse_args(argv)
     database_url = os.getenv("DATABASE_URL")
     if not database_url:
@@ -192,14 +212,60 @@ def patrol_main(argv: Sequence[str] | None = None) -> int:
 
     repository = PostgresRetailRepository(build_session_factory(database_url))
     findings = triage_stores(repository, store_id=cast(str | None, args.store_id))
-    if args.json:
+    return report_findings(
+        findings,
+        as_json=cast(bool, args.json),
+        fail_on_p0=cast(bool, args.fail_on_p0),
+        notifier=_notifier(args),
+    )
+
+
+def _notifier(args: argparse.Namespace) -> PatrolNotifier | None:
+    url = cast(str | None, args.notify_url)
+    if not url:
+        return None
+    state = cast(Path | str | None, args.state_file)
+    return PatrolNotifier(
+        url,
+        minimum_priority=Priority(cast(str, args.notify_min_priority)),
+        state_path=Path(state) if state else None,
+    )
+
+
+def report_findings(
+    findings: Sequence[TriageFinding],
+    *,
+    as_json: bool = False,
+    fail_on_p0: bool = False,
+    notifier: PatrolNotifier | None = None,
+    stdout: TextIO | None = None,
+    stderr: TextIO | None = None,
+) -> int:
+    """Print findings, send new ones to the webhook, and return the exit status.
+
+    Exit status: 2 when ``fail_on_p0`` and a P0 exists, 3 when the webhook failed, else 0.
+    """
+
+    out = stdout or sys.stdout
+    err = stderr or sys.stderr
+    if as_json:
         payload = to_jsonable_python([asdict(finding) for finding in findings])
-        print(json.dumps(payload, indent=2))
+        print(json.dumps(payload, indent=2), file=out)
     else:
-        print(format_findings(findings))
-    if args.fail_on_p0 and any(finding.priority is Priority.P0 for finding in findings):
+        print(format_findings(findings), file=out)
+    notify_failed = False
+    if notifier is not None:
+        try:
+            sent = notifier.notify(findings)
+        except NotificationError as error:
+            print(f"Could not send the patrol notification: {error}", file=err)
+            notify_failed = True
+        else:
+            if sent:
+                print(f"Sent {len(sent)} new finding(s) to the webhook.", file=err)
+    if fail_on_p0 and any(finding.priority is Priority.P0 for finding in findings):
         return 2
-    return 0
+    return 3 if notify_failed else 0
 
 
 if __name__ == "__main__":

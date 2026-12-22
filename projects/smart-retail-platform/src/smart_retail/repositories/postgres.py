@@ -892,6 +892,15 @@ class PostgresRetailRepository:
             row = session.get(AnalyticsRunRow, run_id)
             return _analytics_run(row) if row else None
 
+    def latest_analytics_run(self) -> AnalyticsRun | None:
+        with self._sessions() as session:
+            row = session.scalars(
+                select(AnalyticsRunRow)
+                .order_by(AnalyticsRunRow.created_at.desc(), AnalyticsRunRow.run_id.desc())
+                .limit(1)
+            ).first()
+            return _analytics_run(row) if row else None
+
     def list_inventory_anomalies(
         self,
         run_id: str,

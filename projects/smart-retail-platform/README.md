@@ -65,8 +65,16 @@ P0 Dairy case (sensor-1) at store-1 has been above 5°C for 16 minutes
 - Without a model API key, or without `X-API-Key`, chat still answers from the procedures
   (`mode: knowledge_only`).
 - `GET /copilot/inbox` shows what needs you now: patrol findings (P0 most urgent), each with
-  options, a recommended choice and the reason, plus approvals for your role.
-- `smart-retail-patrol --fail-on-p0` runs the same patrol from cron and exits 2 on a P0.
+  options, a recommended choice and the reason, plus approvals for your role. The patrol checks
+  refrigeration devices and, when an analytics run exists, the newest stockout, low-coverage and
+  demand-spike signals from the latest run.
+- `smart-retail-patrol --fail-on-p0` runs the same patrol from cron and exits 2 on a P0. Add
+  `--notify-url` (or `SMART_RETAIL_PATROL_WEBHOOK_URL`) to post new findings to a Slack-style
+  incoming webhook, `--notify-min-priority P1` to include P1, and `--state-file` (or
+  `SMART_RETAIL_PATROL_STATE_FILE`) so each finding is sent only once. A failed post exits 3.
+- Questions can be in Chinese. In knowledge-only mode a built-in store-operations glossary adds
+  the English terms before searching the English procedures; the agent translates its own
+  `search_knowledge` queries.
 - `SMART_RETAIL_COPILOT_MISSION` adds standing rules for your deployment to the agent's
   instructions.
 
