@@ -12,6 +12,7 @@ from smart_retail.analytics.results import AnalyticsRun
 from smart_retail.domain import (
     ActorRole,
     ApprovalRequest,
+    ApprovalStatus,
     AuditActor,
     Device,
     DeviceEvent,
@@ -112,6 +113,27 @@ class InMemoryRetailRepository:
     def get_device(self, device_id: str) -> Device | None:
         with self._lock:
             return self._devices.get(device_id)
+
+    def find_stores(self, query: str | None, *, limit: int) -> list[Store]:
+        with self._lock:
+            matches = [
+                store
+                for store in self._stores.values()
+                if _contains(query, store.store_id, store.name)
+            ]
+        return sorted(matches, key=lambda store: store.store_id)[:limit]
+
+    def find_skus(self, query: str | None, *, limit: int) -> list[Sku]:
+        with self._lock:
+            matches = [sku for sku in self._skus.values() if _contains(query, sku.sku, sku.name)]
+        return sorted(matches, key=lambda sku: sku.sku)[:limit]
+
+    def list_store_devices(self, store_id: str, *, limit: int) -> list[Device]:
+        with self._lock:
+            if store_id not in self._stores:
+                raise ResourceNotFoundError(f"store not found: {store_id}")
+            devices = [device for device in self._devices.values() if device.store_id == store_id]
+        return sorted(devices, key=lambda device: device.device_id)[:limit]
 
     def record_device_event(
         self,
@@ -278,6 +300,26 @@ class InMemoryRetailRepository:
     def get_approval(self, approval_id: str) -> ApprovalRequest | None:
         with self._lock:
             return self._approvals.get(approval_id)
+
+    def list_approvals(
+        self,
+        *,
+        status: ApprovalStatus | None,
+        tool_names: Sequence[str] | None,
+        limit: int,
+    ) -> list[ApprovalRequest]:
+        with self._lock:
+            approvals = [
+                approval
+                for approval in self._approvals.values()
+                if (status is None or approval.status is status)
+                and (tool_names is None or approval.tool_name in tool_names)
+            ]
+        approvals.sort(
+            key=lambda approval: (approval.created_at, approval.approval_id),
+            reverse=True,
+        )
+        return approvals[:limit]
 
     def decide_approval(
         self,
@@ -493,3 +535,10 @@ def _cosine_similarity(left: Sequence[float], right: Sequence[float]) -> float:
     if left_norm == 0 or right_norm == 0:
         return 0.0
     return sum(a * b for a, b in zip(left, right, strict=True)) / (left_norm * right_norm)
+
+
+def _contains(query: str | None, *values: str) -> bool:
+    if query is None or not query.strip():
+        return True
+    needle = query.strip().casefold()
+    return any(needle in value.casefold() for value in values)

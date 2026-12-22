@@ -33,3 +33,11 @@ class CopilotAnswer:
     insufficient_evidence: bool
     provider: str
     retrieved_chunks: int
+
+
+@dataclass(frozen=True, slots=True)
+class ConversationMessage:
+    """One earlier message in a Copilot conversation, replayed to the model as context."""
+
+    role: Literal["user", "assistant"]
+    content: str

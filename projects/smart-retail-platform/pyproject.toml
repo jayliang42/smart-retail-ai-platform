@@ -35,6 +35,8 @@ smart-retail-run-analytics = "smart_retail.analytics.batch:main"
 smart-retail-ingest-knowledge = "smart_retail.knowledge.ingestion:main"
 smart-retail-evaluate-copilot = "smart_retail.copilot.evaluation:main"
 smart-retail-evaluate-live-agent = "smart_retail.copilot.live_evaluation:main"
+smart-retail-chat = "smart_retail.copilot.cli:chat_main"
+smart-retail-patrol = "smart_retail.copilot.cli:patrol_main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

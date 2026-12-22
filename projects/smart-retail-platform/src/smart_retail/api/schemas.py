@@ -6,7 +6,9 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from smart_retail.copilot.chat import ChatMode, ChatStatus
 from smart_retail.copilot.tools import ToolStatus
+from smart_retail.copilot.triage import Priority
 from smart_retail.domain import ActorRole, ApprovalStatus, DeviceStatus, DeviceType
 
 
@@ -243,3 +245,72 @@ class AgentRunResponse(BaseModel):
     tool_results: tuple[ToolExecutionResultResponse, ...]
     steps: int = Field(ge=1)
     telemetry: AgentTelemetryResponse
+
+
+class ChatRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    message: str = Field(min_length=1, max_length=2000)
+    conversation_id: str | None = Field(
+        default=None,
+        max_length=64,
+        description="Omit to start a conversation; send the ID from the last reply to continue.",
+    )
+    top_k: int = Field(default=5, ge=1, le=10)
+
+
+class PendingApprovalResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    approval_id: str
+    summary: str
+    status: ApprovalStatus
+    approver_roles: tuple[str, ...]
+
+
+class ChatResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    conversation_id: str
+    mode: ChatMode
+    status: ChatStatus
+    message: str = Field(description="The text to show the person.")
+    answer: CopilotAnswerResponse | None
+    pending_approvals: tuple[PendingApprovalResponse, ...]
+    approval_updates: tuple[str, ...]
+    tool_results: tuple[ToolExecutionResultResponse, ...]
+    telemetry: AgentTelemetryResponse | None
+    notice: str | None
+
+
+class ApprovalSummaryResponse(ApprovalResponse):
+    summary: str
+    approver_roles: tuple[str, ...]
+
+
+class TriageOptionResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    key: str
+    label: str
+    tradeoff: str
+
+
+class InboxItemResponse(BaseModel):
+    kind: Literal["finding", "approval"]
+    item_id: str
+    priority: Priority
+    title: str
+    detail: str
+    store_id: str | None
+    reference: str | None
+    evidence: tuple[str, ...]
+    options: tuple[TriageOptionResponse, ...]
+    recommended: str | None
+    reason: str | None
+
+
+class InboxResponse(BaseModel):
+    checked_at: datetime
+    counts: dict[str, int]
+    items: tuple[InboxItemResponse, ...]

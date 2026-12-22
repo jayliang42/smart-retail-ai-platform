@@ -11,7 +11,7 @@ from smart_retail.analytics.batch import build_inventory_intelligence_batch
 from smart_retail.analytics.data_quality import load_daily_metrics
 from smart_retail.api.app import create_app
 from smart_retail.copilot.agent import AgentSession, AgentTurn
-from smart_retail.copilot.models import GeneratedCopilotAnswer
+from smart_retail.copilot.models import ConversationMessage, GeneratedCopilotAnswer
 from smart_retail.copilot.tools import (
     ToolDefinition,
     ToolExecutionResult,
@@ -69,8 +69,9 @@ class _ApiAgentModel:
         tools: Sequence[ToolDefinition],
         *,
         requester: str,
+        history: Sequence[ConversationMessage] = (),
     ) -> AgentSession:
-        del question, context, tools, requester
+        del question, context, tools, requester, history
         return _ApiAgentSession()
 
 

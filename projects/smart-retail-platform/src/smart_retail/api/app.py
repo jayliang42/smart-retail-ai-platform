@@ -5,6 +5,7 @@ import logging
 import os
 import time
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Annotated, cast
 from uuid import uuid4
@@ -18,6 +19,9 @@ from smart_retail.api.schemas import (
     AnalyticsRunResponse,
     ApprovalDecisionRequest,
     ApprovalResponse,
+    ApprovalSummaryResponse,
+    ChatRequest,
+    ChatResponse,
     CopilotAnswerResponse,
     CopilotAskRequest,
     DemandForecastResponse,
@@ -26,6 +30,8 @@ from smart_retail.api.schemas import (
     DeviceEventResponse,
     DeviceResponse,
     HealthResponse,
+    InboxItemResponse,
+    InboxResponse,
     InventoryAdjustmentCreate,
     InventoryAnomalyResponse,
     InventoryResponse,
@@ -36,6 +42,7 @@ from smart_retail.api.schemas import (
     SkuResponse,
     StoreCreate,
     StoreResponse,
+    TriageOptionResponse,
 )
 from smart_retail.copilot.agent import (
     AgentModel,
@@ -46,6 +53,7 @@ from smart_retail.copilot.agent import (
     ModelCostRates,
     OpenAIAgentModel,
 )
+from smart_retail.copilot.chat import ChatService, ConversationNotFoundError, ConversationStore
 from smart_retail.copilot.generators import (
     AnswerGenerator,
     ExtractiveAnswerGenerator,
@@ -53,9 +61,17 @@ from smart_retail.copilot.generators import (
     OpenAIAnswerGenerator,
 )
 from smart_retail.copilot.service import CopilotService, GroundingError
-from smart_retail.copilot.tools import ToolGateway, ToolPermissionError
+from smart_retail.copilot.tools import (
+    ToolGateway,
+    ToolPermissionError,
+    approvable_tools,
+    approver_roles,
+    describe_approval,
+)
+from smart_retail.copilot.triage import Priority, triage_stores
 from smart_retail.domain import (
     ActorRole,
+    ApprovalStatus,
     AuditActor,
     Device,
     DeviceEvent,
@@ -146,7 +162,19 @@ def _default_answer_generator() -> AnswerGenerator:
 def _default_agent_model() -> AgentModel | None:
     if not os.getenv("OPENAI_API_KEY"):
         return None
-    return OpenAIAgentModel(model=os.getenv("OPENAI_MODEL", "gpt-5.6-luna"))
+    return OpenAIAgentModel(
+        model=os.getenv("OPENAI_MODEL", "gpt-5.6-luna"),
+        mission=os.getenv("SMART_RETAIL_COPILOT_MISSION"),
+    )
+
+
+def _optional_principal(
+    request: Request,
+    api_key: Annotated[str | None, Header(alias="X-API-Key")] = None,
+) -> Principal | None:
+    if api_key is None:
+        return None
+    return _authenticated_principal(request, api_key)
 
 
 def _default_cost_rates() -> ModelCostRates | None:
@@ -167,6 +195,7 @@ EmbeddingDependency = Annotated[EmbeddingProvider, Depends(_embedding_provider)]
 AnswerGeneratorDependency = Annotated[AnswerGenerator, Depends(_answer_generator)]
 AgentModelDependency = Annotated[AgentModel | None, Depends(_agent_model)]
 AuthenticatedPrincipalDependency = Annotated[Principal, Depends(_authenticated_principal)]
+OptionalPrincipalDependency = Annotated[Principal | None, Depends(_optional_principal)]
 EventLimitQuery = Annotated[int, Query(ge=1, le=100)]
 ResultLimitQuery = Annotated[int, Query(ge=1, le=500)]
 
@@ -191,6 +220,7 @@ def create_app(
     agent_model: AgentModel | None = None,
     authenticator: ApiKeyAuthenticator | None = None,
     model_cost_rates: ModelCostRates | None = None,
+    conversation_store: ConversationStore | None = None,
 ) -> FastAPI:
     """Build an app; explicit repository injection keeps API tests fast and isolated."""
 
@@ -210,6 +240,7 @@ def create_app(
     app.state.agent_model = agent_model or _default_agent_model()
     app.state.authenticator = authenticator or ApiKeyAuthenticator.from_environment()
     app.state.model_cost_rates = model_cost_rates or _default_cost_rates()
+    app.state.conversations = conversation_store or ConversationStore()
 
     @app.middleware("http")
     async def observe_request(
@@ -596,6 +627,160 @@ def create_app(
                 detail=str(error),
             ) from error
         return AgentRunResponse.model_validate(result)
+
+    @app.post(
+        "/copilot/chat",
+        response_model=ChatResponse,
+        tags=["copilot"],
+        summary="Talk to the Copilot",
+        description=(
+            "The main entry point. Send a message; send conversation_id from the previous reply "
+            "to continue. With X-API-Key and a configured model the Copilot can look up live "
+            "data and request changes; otherwise it answers from the procedures only."
+        ),
+    )
+    def chat_with_copilot(
+        payload: ChatRequest,
+        repo: RepositoryDependency,
+        embedder: EmbeddingDependency,
+        generator: AnswerGeneratorDependency,
+        model: AgentModelDependency,
+        principal: OptionalPrincipalDependency,
+    ) -> ChatResponse:
+        service = ChatService(
+            repo,
+            embedder,
+            generator,
+            model,
+            cast(ConversationStore, app.state.conversations),
+            cost_rates=cast(ModelCostRates | None, app.state.model_cost_rates),
+        )
+        try:
+            result = service.chat(
+                payload.message,
+                principal=principal,
+                conversation_id=payload.conversation_id,
+                top_k=payload.top_k,
+            )
+        except ConversationNotFoundError as error:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(error)) from error
+        return ChatResponse.model_validate(result)
+
+    @app.get(
+        "/copilot/inbox",
+        response_model=InboxResponse,
+        tags=["copilot"],
+        summary="What needs me now",
+        description=(
+            "Store patrol findings (P0 most urgent) plus the pending approvals the caller's "
+            "role can decide. Each finding carries options, a recommended choice and why."
+        ),
+    )
+    def get_inbox(
+        repo: RepositoryDependency,
+        principal: AuthenticatedPrincipalDependency,
+        store_id: str | None = None,
+        limit: ResultLimitQuery = 100,
+    ) -> InboxResponse:
+        try:
+            findings = triage_stores(repo, store_id=store_id)
+        except ResourceNotFoundError as error:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(error)) from error
+        items = [
+            InboxItemResponse(
+                kind="finding",
+                item_id=finding.finding_id,
+                priority=finding.priority,
+                title=finding.title,
+                detail=finding.detail,
+                store_id=finding.store_id,
+                reference=finding.reference,
+                evidence=finding.evidence,
+                options=tuple(
+                    TriageOptionResponse.model_validate(option) for option in finding.options
+                ),
+                recommended=finding.recommended,
+                reason=finding.reason,
+            )
+            for finding in findings
+        ]
+        tool_names = approvable_tools(principal.role)
+        approvals = (
+            repo.list_approvals(status=ApprovalStatus.PENDING, tool_names=tool_names, limit=limit)
+            if tool_names
+            else []
+        )
+        for approval in approvals:
+            arguments_store = approval.arguments.get("store_id")
+            if store_id is not None and arguments_store != store_id:
+                continue
+            items.append(
+                InboxItemResponse(
+                    kind="approval",
+                    item_id=approval.approval_id,
+                    priority=Priority.P1,
+                    title=describe_approval(approval),
+                    detail=(
+                        f"Requested by {approval.requester} at "
+                        f"{approval.created_at.isoformat()}"
+                    ),
+                    store_id=arguments_store if isinstance(arguments_store, str) else None,
+                    reference=None,
+                    evidence=(approval.call_id,),
+                    options=(
+                        TriageOptionResponse(
+                            key="approve",
+                            label="Approve and apply the change",
+                            tradeoff="The change is applied immediately.",
+                        ),
+                        TriageOptionResponse(
+                            key="reject",
+                            label="Reject the request",
+                            tradeoff="Nothing changes; the requester sees the rejection.",
+                        ),
+                    ),
+                    recommended=None,
+                    reason="Only a person with an approver role decides this.",
+                )
+            )
+        order = {Priority.P0: 0, Priority.P1: 1, Priority.P2: 2}
+        items.sort(key=lambda item: order[item.priority])
+        items = items[:limit]
+        counts = {
+            level.value: sum(1 for item in items if item.priority is level) for level in order
+        }
+        return InboxResponse(checked_at=datetime.now(UTC), counts=counts, items=tuple(items))
+
+    @app.get(
+        "/approvals",
+        response_model=list[ApprovalSummaryResponse],
+        tags=["approvals"],
+        summary="List approvals the caller can decide",
+    )
+    def list_approvals(
+        repo: RepositoryDependency,
+        principal: AuthenticatedPrincipalDependency,
+        approval_status: Annotated[ApprovalStatus | None, Query(alias="status")] = (
+            ApprovalStatus.PENDING
+        ),
+        limit: ResultLimitQuery = 100,
+    ) -> list[ApprovalSummaryResponse]:
+        tool_names = approvable_tools(principal.role)
+        if not tool_names:
+            return []
+        approvals = repo.list_approvals(status=approval_status, tool_names=tool_names, limit=limit)
+        return [
+            ApprovalSummaryResponse.model_validate(
+                {
+                    **ApprovalResponse.model_validate(approval).model_dump(),
+                    "summary": describe_approval(approval),
+                    "approver_roles": tuple(
+                        role.value for role in approver_roles(approval.tool_name)
+                    ),
+                }
+            )
+            for approval in approvals
+        ]
 
     @app.get(
         "/audit-events",

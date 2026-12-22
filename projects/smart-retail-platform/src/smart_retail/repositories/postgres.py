@@ -20,6 +20,7 @@ from sqlalchemy import (
     Text,
     create_engine,
     func,
+    or_,
     select,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -447,6 +448,44 @@ class PostgresRetailRepository:
             row = session.get(DeviceRow, device_id)
             return _device(row) if row else None
 
+    def find_stores(self, query: str | None, *, limit: int) -> list[Store]:
+        statement = select(StoreRow).order_by(StoreRow.store_id).limit(limit)
+        if query and query.strip():
+            pattern = _contains_pattern(query)
+            statement = statement.where(
+                or_(
+                    StoreRow.store_id.ilike(pattern, escape="\\"),
+                    StoreRow.name.ilike(pattern, escape="\\"),
+                )
+            )
+        with self._sessions() as session:
+            return [Store(row.store_id, row.name) for row in session.scalars(statement)]
+
+    def find_skus(self, query: str | None, *, limit: int) -> list[Sku]:
+        statement = select(SkuRow).order_by(SkuRow.sku).limit(limit)
+        if query and query.strip():
+            pattern = _contains_pattern(query)
+            statement = statement.where(
+                or_(
+                    SkuRow.sku.ilike(pattern, escape="\\"),
+                    SkuRow.name.ilike(pattern, escape="\\"),
+                )
+            )
+        with self._sessions() as session:
+            return [Sku(row.sku, row.name) for row in session.scalars(statement)]
+
+    def list_store_devices(self, store_id: str, *, limit: int) -> list[Device]:
+        with self._sessions() as session:
+            if session.get(StoreRow, store_id) is None:
+                raise ResourceNotFoundError(f"store not found: {store_id}")
+            statement = (
+                select(DeviceRow)
+                .where(DeviceRow.store_id == store_id)
+                .order_by(DeviceRow.device_id)
+                .limit(limit)
+            )
+            return [_device(row) for row in session.scalars(statement)]
+
     def record_device_event(
         self,
         event: DeviceEvent,
@@ -735,6 +774,28 @@ class PostgresRetailRepository:
         with self._sessions() as session:
             row = session.get(ApprovalRequestRow, approval_id)
             return _approval_request(row) if row else None
+
+    def list_approvals(
+        self,
+        *,
+        status: ApprovalStatus | None,
+        tool_names: Sequence[str] | None,
+        limit: int,
+    ) -> list[ApprovalRequest]:
+        statement = (
+            select(ApprovalRequestRow)
+            .order_by(
+                ApprovalRequestRow.created_at.desc(),
+                ApprovalRequestRow.approval_id.desc(),
+            )
+            .limit(limit)
+        )
+        if status is not None:
+            statement = statement.where(ApprovalRequestRow.status == status.value)
+        if tool_names is not None:
+            statement = statement.where(ApprovalRequestRow.tool_name.in_(list(tool_names)))
+        with self._sessions() as session:
+            return [_approval_request(row) for row in session.scalars(statement)]
 
     def decide_approval(
         self,
@@ -1189,3 +1250,8 @@ def _knowledge_search_result(
         content=row.content,
         score=max(-1.0, min(1.0, score)),
     )
+
+
+def _contains_pattern(query: str) -> str:
+    escaped = query.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"

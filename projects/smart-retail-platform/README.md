@@ -34,6 +34,44 @@ The evolving vertical product now supports:
 - JSON request tracing plus Agent token, latency, tool, and optional cost telemetry; and
 - a 60-case deterministic Copilot regression suite in CI.
 
+## Talk to the Copilot
+
+The Copilot has one entry point, `POST /copilot/chat`, and a terminal client so you do not have to
+hand-write JSON:
+
+```bash
+SMART_RETAIL_URL=http://localhost:8000 SMART_RETAIL_API_KEY=replace-with-your-key \
+  .venv/bin/smart-retail-chat
+> 牛奶在 Loop 店还有多少？
+[answered] Chicago Loop has 12 units of Whole Milk.
+> 把价格改成 3.49
+[needs_approval] The price change is waiting for a pricing lead.
+  waiting for admin, pricing_lead: Set the price of sku-1 at store-1 to 3.49 USD (...) [approval-...]
+> /inbox
+P0 Dairy case (sensor-1) at store-1 has been above 5°C for 16 minutes
+   * Move exposed product to a safe case, notify the store manager and open a critical ...
+   - Check product temperature with a calibrated handheld thermometer first
+   why: The manual says a reading above 5°C for 15 minutes needs product moved ...
+```
+
+(The transcript shows the shape of the output; wording comes from the model.)
+
+- Name stores, products and devices in plain words. The agent looks up the IDs itself and asks
+  when several match.
+- Send `conversation_id` from the last reply to continue a conversation.
+- Every reply has a `status`: `answered`, `needs_approval`, `needs_more_info` or `failed`.
+- Price and inventory changes wait for an approver. `GET /approvals` lists the ones your role can
+  decide; after a decision, the next chat turn tells the agent what happened.
+- Without `OPENAI_API_KEY`, or without `X-API-Key`, chat still answers from the procedures
+  (`mode: knowledge_only`).
+- `GET /copilot/inbox` shows what needs you now: patrol findings (P0 most urgent), each with
+  options, a recommended choice and the reason, plus approvals for your role.
+- `smart-retail-patrol --fail-on-p0` runs the same patrol from cron and exits 2 on a P0.
+- `SMART_RETAIL_COPILOT_MISSION` adds standing rules for your deployment to the agent's
+  instructions.
+
+`/copilot/ask` and `/copilot/agent` still work for existing callers.
+
 See [the architecture](docs/ARCHITECTURE.md), [English demo script](docs/DEMO_SCRIPT.md), and
 [delivery checklist](PROJECT_PLAN.md).
 
