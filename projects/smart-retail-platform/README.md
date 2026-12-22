@@ -36,8 +36,12 @@ The evolving vertical product now supports:
 
 ## Talk to the Copilot
 
-The Copilot has one entry point, `POST /copilot/chat`, and a terminal client so you do not have to
-hand-write JSON:
+The Copilot has one entry point, `POST /copilot/chat`. The quickest way in is the browser console
+at `http://localhost:8000/console` (the API root redirects there): a chat on the left and the
+"Needs you" inbox on the right, with Approve and Reject buttons on pending changes. Paste an API
+key from `SMART_RETAIL_API_KEYS` to see live data; the key stays in that browser tab only.
+
+There is also a terminal client:
 
 ```bash
 SMART_RETAIL_URL=http://localhost:8000 SMART_RETAIL_API_KEY=replace-with-your-key \
@@ -276,7 +280,8 @@ python3.13 -m venv .venv
 ```
 
 Without `DATABASE_URL`, the API uses the in-memory repository. Open
-`http://localhost:8000/docs` to explore the API.
+`http://localhost:8000/console` to talk to the Copilot, or `http://localhost:8000/docs` to explore
+the API.
 
 ## Run with PostgreSQL
 

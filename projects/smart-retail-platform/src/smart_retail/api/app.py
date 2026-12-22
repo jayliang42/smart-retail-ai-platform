@@ -6,11 +6,13 @@ import os
 import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
+from functools import cache
+from importlib import resources
 from typing import Annotated, cast
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
-from starlette.responses import Response
+from starlette.responses import RedirectResponse, Response
 
 from smart_retail.api.schemas import (
     AgentAskRequest,
@@ -153,6 +155,35 @@ def _authenticated_principal(
     return principal
 
 
+_CONSOLE_ASSETS = {
+    "console.html": "text/html; charset=utf-8",
+    "console.css": "text/css; charset=utf-8",
+    "console.js": "text/javascript; charset=utf-8",
+}
+_CONSOLE_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; "
+        "img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+    ),
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-cache",
+}
+
+
+@cache
+def _console_asset(name: str) -> str:
+    return resources.files("smart_retail.api").joinpath("static", name).read_text(encoding="utf-8")
+
+
+def _console_response(name: str) -> Response:
+    return Response(
+        content=_console_asset(name),
+        media_type=_CONSOLE_ASSETS[name],
+        headers=_CONSOLE_HEADERS,
+    )
+
+
 def _default_answer_generator() -> AnswerGenerator:
     if os.getenv("OPENAI_API_KEY"):
         return FallbackAnswerGenerator(
@@ -274,6 +305,20 @@ def create_app(
             return response
         finally:
             reset_request_id(request_id_token)
+
+    @app.get("/", include_in_schema=False)
+    def root() -> RedirectResponse:
+        return RedirectResponse("/console")
+
+    @app.get("/console", include_in_schema=False)
+    def console_page() -> Response:
+        return _console_response("console.html")
+
+    @app.get("/console/{name}", include_in_schema=False)
+    def console_asset(name: str) -> Response:
+        if name not in _CONSOLE_ASSETS or name == "console.html":
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="not found")
+        return _console_response(name)
 
     @app.get("/health", response_model=HealthResponse, tags=["operations"])
     def health(repo: RepositoryDependency) -> HealthResponse:
