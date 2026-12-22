@@ -318,3 +318,51 @@ def test_postgres_high_risk_approval_executes_price_change_once() -> None:
     assert repository.get_approval(pending.approval_id) == executed
     price = repository.get_price(store_id, sku)
     assert price is not None and str(price.amount) == "4.99"
+
+
+def test_postgres_discovery_queries_and_approval_listing() -> None:
+    assert DATABASE_URL is not None
+    suffix = uuid4().hex[:12]
+    store_id = f"disc-store-{suffix}"
+    repository = PostgresRetailRepository(build_session_factory(DATABASE_URL))
+    repository.create_store(Store(store_id, f"Discovery 100%_Loop {suffix}"))
+    repository.create_sku(Sku(f"disc-sku-{suffix}", f"Discovery Milk {suffix}"))
+    repository.create_device(
+        Device(
+            device_id=f"disc-sensor-{suffix}",
+            store_id=store_id,
+            device_type=DeviceType.TEMPERATURE_SENSOR,
+            display_name="Dairy case",
+        )
+    )
+
+    stores = repository.find_stores(f"100%_loop {suffix}", limit=5)
+    wildcard_is_literal = repository.find_stores(f"Discovery_100%_loop {suffix}", limit=5)
+    skus = repository.find_skus(f"MILK {suffix}", limit=5)
+    devices = repository.list_store_devices(store_id, limit=5)
+
+    assert [store.store_id for store in stores] == [store_id]
+    assert wildcard_is_literal == []
+    assert [sku.sku for sku in skus] == [f"disc-sku-{suffix}"]
+    assert [device.device_id for device in devices] == [f"disc-sensor-{suffix}"]
+
+    pending = ToolGateway(repository).execute(
+        ToolInvocation(
+            call_id=f"disc-call-{suffix}",
+            name="adjust_inventory",
+            arguments={
+                "store_id": store_id,
+                "sku": f"disc-sku-{suffix}",
+                "quantity_delta": 3,
+                "reason": "discovery test",
+            },
+            scope=f"conv-{suffix}",
+        )
+    )
+    listed = repository.list_approvals(
+        status=ApprovalStatus.PENDING,
+        tool_names=("adjust_inventory",),
+        limit=500,
+    )
+    assert pending.approval_id in {approval.approval_id for approval in listed}
+    assert repository.list_approvals(status=ApprovalStatus.PENDING, tool_names=(), limit=5) == []

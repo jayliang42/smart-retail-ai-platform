@@ -10,11 +10,16 @@ flowchart LR
     Batch["Validated analytics batch"] --> Repo
     Batch --> Models["Anomaly rules + demand forecast baselines"]
 
-    API --> Copilot["Copilot service / bounded AgentRunner"]
+    API --> Chat["/copilot/chat: conversation + status"]
+    Chat --> Copilot["Copilot service / bounded AgentRunner"]
+    Patrol["Store patrol: manual-based P0/P1/P2 rules"] --> Repo
+    API --> Inbox["/copilot/inbox: findings + approvals by role"]
+    Inbox --> Patrol
+    Cron["smart-retail-patrol (cron)"] --> Patrol
     Copilot --> Cache["Bounded embedding cache"]
     Cache --> Retrieval["Versioned knowledge retrieval"]
     Retrieval --> PG
-    Copilot --> LLM["OpenAI Responses structured output"]
+    Copilot --> LLM["OpenAI Responses or Claude Messages, structured output"]
     LLM --> Tools["Typed tool gateway"]
     Tools --> Repo
     Tools --> Approval["Persistent approval state machine"]
@@ -34,6 +39,10 @@ flowchart LR
   approvals. Execution requires a server-resolved API-key identity with an allowed role.
 - Direct operations writes require a server-resolved role and persist an actor audit event in the
   same transaction as the business mutation. Audit queries are admin-only.
+- Conversations belong to the API-key identity that started them; another identity gets 404.
+  Without a key, chat answers from the procedures only and cannot call tools.
+- Write tools get their idempotency key from the server (conversation ID + model call ID), so a
+  model cannot reuse or invent one.
 - Generated citations are checked against the exact knowledge chunks and tool results available in
   that run. Invented citation IDs fail the request.
 - PostgreSQL constraints and idempotency keys remain the final defense against invalid or repeated
@@ -46,7 +55,7 @@ flowchart LR
 
 The local path uses Docker Compose with a pgvector-enabled PostgreSQL container. The cloud blueprint
 uses the same application image, a managed Render PostgreSQL instance, an Alembic pre-deploy gate,
-and deterministic knowledge ingestion. The API can run without an OpenAI key for retrieval and
+and deterministic knowledge ingestion. The API can run without a model key for retrieval and
 extractive cited answers; the live multi-step Agent intentionally returns 503 when no model provider
 is configured.
 

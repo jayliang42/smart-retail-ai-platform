@@ -17,7 +17,7 @@ from smart_retail.copilot.agent import (
     ModelUsage,
     TransientAgentError,
 )
-from smart_retail.copilot.models import GeneratedCopilotAnswer
+from smart_retail.copilot.models import ConversationMessage, GeneratedCopilotAnswer
 from smart_retail.copilot.tools import ToolDefinition, ToolExecutionResult, ToolInvocation
 from smart_retail.domain import ApprovalStatus, InventoryAdjustment, Sku, Store
 from smart_retail.knowledge.embedding import HashingEmbeddingProvider
@@ -58,8 +58,9 @@ class _InventoryModel:
         tools: Sequence[ToolDefinition],
         *,
         requester: str,
+        history: Sequence[ConversationMessage] = (),
     ) -> AgentSession:
-        del question, context, tools, requester
+        del question, context, tools, requester, history
         return _InventorySession()
 
 
@@ -100,8 +101,9 @@ class _HighRiskModel(_InventoryModel):
         tools: Sequence[ToolDefinition],
         *,
         requester: str,
+        history: Sequence[ConversationMessage] = (),
     ) -> AgentSession:
-        del question, context, tools, requester
+        del question, context, tools, requester, history
         return _HighRiskSession()
 
 
@@ -133,8 +135,9 @@ class _NeverFinishesModel(_InventoryModel):
         tools: Sequence[ToolDefinition],
         *,
         requester: str,
+        history: Sequence[ConversationMessage] = (),
     ) -> AgentSession:
-        del question, context, tools, requester
+        del question, context, tools, requester, history
         return _NeverFinishesSession()
 
 
@@ -171,8 +174,9 @@ class _FlakyModel(_InventoryModel):
         tools: Sequence[ToolDefinition],
         *,
         requester: str,
+        history: Sequence[ConversationMessage] = (),
     ) -> AgentSession:
-        del question, context, tools, requester
+        del question, context, tools, requester, history
         return self.session
 
 
@@ -199,8 +203,9 @@ class _MeteredModel(_InventoryModel):
         tools: Sequence[ToolDefinition],
         *,
         requester: str,
+        history: Sequence[ConversationMessage] = (),
     ) -> AgentSession:
-        del question, context, tools, requester
+        del question, context, tools, requester, history
         return _MeteredSession()
 
 

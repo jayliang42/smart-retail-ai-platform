@@ -34,6 +34,78 @@ The evolving vertical product now supports:
 - JSON request tracing plus Agent token, latency, tool, and optional cost telemetry; and
 - a 60-case deterministic Copilot regression suite in CI.
 
+## Talk to the Copilot
+
+The Copilot has one entry point, `POST /copilot/chat`, and a terminal client so you do not have to
+hand-write JSON:
+
+```bash
+SMART_RETAIL_URL=http://localhost:8000 SMART_RETAIL_API_KEY=replace-with-your-key \
+  .venv/bin/smart-retail-chat
+> 牛奶在 Loop 店还有多少？
+[answered] Chicago Loop has 12 units of Whole Milk.
+> 把价格改成 3.49
+[needs_approval] The price change is waiting for a pricing lead.
+  waiting for admin, pricing_lead: Set the price of sku-1 at store-1 to 3.49 USD (...) [approval-...]
+> /inbox
+P0 Dairy case (sensor-1) at store-1 has been above 5°C for 16 minutes
+   * Move exposed product to a safe case, notify the store manager and open a critical ...
+   - Check product temperature with a calibrated handheld thermometer first
+   why: The manual says a reading above 5°C for 15 minutes needs product moved ...
+```
+
+(The transcript shows the shape of the output; wording comes from the model.)
+
+- Name stores, products and devices in plain words. The agent looks up the IDs itself and asks
+  when several match.
+- Send `conversation_id` from the last reply to continue a conversation.
+- Every reply has a `status`: `answered`, `needs_approval`, `needs_more_info` or `failed`.
+- Price and inventory changes wait for an approver. `GET /approvals` lists the ones your role can
+  decide; after a decision, the next chat turn tells the agent what happened.
+- Without a model API key, or without `X-API-Key`, chat still answers from the procedures
+  (`mode: knowledge_only`).
+- `GET /copilot/inbox` shows what needs you now: patrol findings (P0 most urgent), each with
+  options, a recommended choice and the reason, plus approvals for your role.
+- `smart-retail-patrol --fail-on-p0` runs the same patrol from cron and exits 2 on a P0.
+- `SMART_RETAIL_COPILOT_MISSION` adds standing rules for your deployment to the agent's
+  instructions.
+
+`/copilot/ask` and `/copilot/agent` still work for existing callers.
+
+### Choose a model
+
+The agent runs on OpenAI or on Claude. Both use an API key billed per token; a ChatGPT or Claude
+chat subscription cannot be used here. Put the variables in `.env` (see `.env.example`) or export
+them; `docker compose` passes them to the API container.
+
+| Variable | Provider | Meaning |
+| --- | --- | --- |
+| `SMART_RETAIL_LLM_PROVIDER` | both | `openai` or `anthropic`. Optional: without it, OpenAI is used when `OPENAI_API_KEY` is set, otherwise Claude when `ANTHROPIC_API_KEY` is set. |
+| `OPENAI_API_KEY` | OpenAI | API key. |
+| `OPENAI_MODEL` | OpenAI | Model name, default `gpt-5.6-luna`. |
+| `ANTHROPIC_API_KEY` | Claude | API key from the Claude Console. |
+| `ANTHROPIC_MODEL` | Claude | Model name, default `claude-opus-5-6`. |
+| `ANTHROPIC_EFFORT` | Claude | `low`, `medium` (default), `high`, `xhigh` or `max`. Higher is more thorough and costs more. |
+| `SMART_RETAIL_INPUT_COST_PER_MILLION_USD`, `SMART_RETAIL_OUTPUT_COST_PER_MILLION_USD` | both | Optional prices for the per-run cost estimate. |
+
+To try Claude on your own machine without creating a key:
+
+```bash
+ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
+SMART_RETAIL_LLM_PROVIDER=anthropic .venv/bin/uvicorn --app-dir src smart_retail.api.app:app
+```
+
+A server or container needs `ANTHROPIC_API_KEY`. Notes on the Claude adapter:
+
+- Tools are sent in strict mode and the final answer uses structured output with the same schema
+  as the OpenAI path, so the citation checks are unchanged.
+- It enables Anthropic's server-side fallback (`fallbacks: "default"`): if the model declines a
+  request, the API retries it on Anthropic's default fallback model instead of failing the turn.
+- `claude-opus-5-6` needs an organization with 30-day data retention; under zero data retention
+  set `ANTHROPIC_MODEL=claude-opus-5-5`.
+- `OPENAI_BASE_URL` and `ANTHROPIC_BASE_URL` work as in each SDK when you run outside Docker; add
+  them to `compose.yaml` if you need them in the container.
+
 See [the architecture](docs/ARCHITECTURE.md), [English demo script](docs/DEMO_SCRIPT.md), and
 [delivery checklist](PROJECT_PLAN.md).
 
@@ -107,10 +179,10 @@ curl -X POST http://localhost:8000/copilot/ask \
   -d '{"question":"What should I do after a verified 15-minute high-temperature alarm?"}'
 ```
 
-Without `OPENAI_API_KEY`, `/copilot/ask` uses the deterministic extractive fallback and the
-multi-step `/copilot/agent` endpoint returns 503. With a key, the application uses the OpenAI
-Responses API with strict structured output and function schemas. Set `OPENAI_MODEL` to route to a
-different evaluated model.
+Without `OPENAI_API_KEY`, `/copilot/ask` uses the deterministic extractive fallback. Without a
+model key (OpenAI or Claude, see [Choose a model](#choose-a-model)), the multi-step
+`/copilot/agent` endpoint returns 503. With a key, the agent uses strict structured output and
+strict function schemas: the OpenAI Responses API or the Claude Messages API.
 
 ## Evaluate the Copilot contracts
 
@@ -132,8 +204,8 @@ PYTHONPATH=src .venv/bin/python -m smart_retail.copilot.live_evaluation \
 ```
 
 It measures exact tool/status sequences, approval behavior, required knowledge sections, tokens,
-latency, and optional cost. The command fails fast without `OPENAI_API_KEY`; there is no checked-in
-live score yet.
+latency, and optional cost. It uses the same provider settings as the API (`--model` overrides the
+model name) and fails fast when no provider is configured; there is no checked-in live score yet.
 
 ## Approve a high-risk Agent action
 
@@ -174,9 +246,12 @@ latency. Agent responses include provider attempts, input/output tokens, tool ca
 optional cost estimate. Cost is only computed when both deployment-specific rates are configured:
 
 ```bash
-export OPENAI_INPUT_COST_PER_MILLION_USD='replace-with-current-rate'
-export OPENAI_OUTPUT_COST_PER_MILLION_USD='replace-with-current-rate'
+export SMART_RETAIL_INPUT_COST_PER_MILLION_USD='replace-with-current-rate'
+export SMART_RETAIL_OUTPUT_COST_PER_MILLION_USD='replace-with-current-rate'
 ```
+
+The older `OPENAI_INPUT_COST_PER_MILLION_USD` and `OPENAI_OUTPUT_COST_PER_MILLION_USD` names still
+work.
 
 Rates are intentionally not hardcoded because model pricing can change.
 
@@ -201,6 +276,7 @@ Without `DATABASE_URL`, the API uses the in-memory repository. Open
 export SMART_RETAIL_API_KEYS='{
   "local-admin-key":{"actor_id":"local-admin","role":"admin"}
 }'
+# Optional, to use the agent: also set OPENAI_API_KEY or ANTHROPIC_API_KEY (see Choose a model)
 docker compose up --build
 ```
 
@@ -246,8 +322,9 @@ or deployment-safety requirement.
 `alembic check`, the 60-case Copilot regression suite, and an OCI image build.
 
 `render.yaml` defines a Docker web service plus managed PostgreSQL. Its pre-deploy command applies
-migrations and idempotently ingests the checked-in knowledge manifest. `OPENAI_API_KEY` and
-`SMART_RETAIL_API_KEYS` are dashboard-provided secrets. Creating the external resources is
+migrations and idempotently ingests the checked-in knowledge manifest. `OPENAI_API_KEY` (or
+`ANTHROPIC_API_KEY` with `SMART_RETAIL_LLM_PROVIDER=anthropic`) and `SMART_RETAIL_API_KEYS` are
+dashboard-provided secrets. Creating the external resources is
 intentionally left to an authorized cloud account owner.
 
 ## Example flow

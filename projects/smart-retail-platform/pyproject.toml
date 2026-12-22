@@ -9,6 +9,7 @@ description = "AI-powered smart retail operations learning platform"
 requires-python = ">=3.12,<3.14"
 dependencies = [
     "alembic>=1.14,<2.0",
+    "anthropic>=2.25,<3.0",
     "fastapi>=0.115,<1.0",
     "openai>=2.0,<3.0",
     "pandas>=2.2,<4.0",
@@ -35,6 +36,8 @@ smart-retail-run-analytics = "smart_retail.analytics.batch:main"
 smart-retail-ingest-knowledge = "smart_retail.knowledge.ingestion:main"
 smart-retail-evaluate-copilot = "smart_retail.copilot.evaluation:main"
 smart-retail-evaluate-live-agent = "smart_retail.copilot.live_evaluation:main"
+smart-retail-chat = "smart_retail.copilot.cli:chat_main"
+smart-retail-patrol = "smart_retail.copilot.cli:patrol_main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

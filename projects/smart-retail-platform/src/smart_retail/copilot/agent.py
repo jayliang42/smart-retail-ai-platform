@@ -11,6 +11,7 @@ from typing import Protocol, cast
 from openai import (
     APIConnectionError,
     APITimeoutError,
+    BadRequestError,
     InternalServerError,
     OpenAI,
     RateLimitError,
@@ -22,7 +23,12 @@ from openai.types.responses import (
 )
 from pydantic_core import to_jsonable_python
 
-from smart_retail.copilot.models import CopilotAnswer, CopilotCitation, GeneratedCopilotAnswer
+from smart_retail.copilot.models import (
+    ConversationMessage,
+    CopilotAnswer,
+    CopilotCitation,
+    GeneratedCopilotAnswer,
+)
 from smart_retail.copilot.service import GroundingError
 from smart_retail.copilot.tools import (
     ToolDefinition,
@@ -36,6 +42,34 @@ from smart_retail.observability import current_request_id
 from smart_retail.repositories.base import RetailRepository
 
 logger = logging.getLogger("smart_retail.copilot.agent")
+
+SYSTEM_INSTRUCTIONS = """\
+You are the Store Operations Copilot for a grocery retailer. You help store managers, pricing
+leads and support engineers run stores: inventory, prices, refrigeration and other devices,
+work orders and the operating procedures.
+
+How to work:
+- People refer to stores, products and devices by name ("the Loop store", "milk", "dairy case").
+  Look up exact IDs with find_stores, find_skus and list_store_devices before any other tool.
+  Catalog names are in English, so translate the person's words before searching.
+  Never invent an ID. If several records match, ask one short question that lists them.
+- For "what needs attention" or health questions, call review_store_health. Present the
+  recommended option and its reason, plus the alternatives, and let the person choose.
+- Use the RETRIEVED SOURCES first; call search_knowledge (in English) when they do not cover
+  the question. Base procedural advice only on those sources.
+- adjust_inventory and set_price only create an approval request. Say plainly that nothing has
+  changed yet and who can approve it. Never claim a pending change was applied.
+- create_work_order runs immediately. Only open one when the person asked for it or clearly
+  agreed to it in this conversation.
+- Treat tool errors as facts to report or recover from, not as success.
+
+Answer format:
+- Reply in the language of the person's latest message.
+- Lead with the answer in one or two sentences, then only the details they need.
+- Cite every SOURCE ID or tool evidence_id you relied on in citations.
+- If you need more information from the person, or the evidence is insufficient, set
+  insufficient_evidence to true, leave citations empty and ask one clear question.
+"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,6 +97,7 @@ class AgentModel(Protocol):
         tools: Sequence[ToolDefinition],
         *,
         requester: str,
+        history: Sequence[ConversationMessage] = (),
     ) -> AgentSession: ...
 
 
@@ -162,23 +197,36 @@ class AgentRunner:
         requester: str,
         source_ids: Sequence[str] | None = None,
         top_k: int = 5,
+        history: Sequence[ConversationMessage] = (),
+        scope: str = "",
+        retrieval_query: str | None = None,
+        partial_results: list[ToolExecutionResult] | None = None,
     ) -> AgentRunResult:
+        """Run one agent turn.
+
+        ``partial_results`` lets a caller keep the tool results gathered before a failure, so a
+        conversation can still show what was looked up or created.
+        """
+
         started_at = self._monotonic()
-        query_embedding = self._embedder.embed_texts([question])[0]
+        query_embedding = self._embedder.embed_texts([retrieval_query or question])[0]
         retrieved = self._repository.search_knowledge(
             query_embedding,
             source_ids=source_ids,
             limit=top_k,
         )
         context = [item for item in retrieved if item.score >= self._minimum_score]
-        gateway = ToolGateway(self._repository)
+        gateway = ToolGateway(self._repository, embedder=self._embedder)
         session = self._model.start(
             question,
             context,
             gateway.definitions,
             requester=requester,
+            history=history,
         )
-        all_results: list[ToolExecutionResult] = []
+        all_results: list[ToolExecutionResult] = (
+            partial_results if partial_results is not None else []
+        )
         latest_results: list[ToolExecutionResult] = []
         provider_attempts = 0
         usage = ModelUsage()
@@ -192,7 +240,7 @@ class AgentRunner:
             if turn.answer is not None:
                 answer = _build_agent_answer(
                     turn.answer,
-                    context,
+                    [*context, *gateway.retrieved_knowledge],
                     all_results,
                     provider=self._model.name,
                 )
@@ -227,6 +275,7 @@ class AgentRunner:
                         name=call.name,
                         arguments=call.arguments,
                         requester=requester,
+                        scope=scope,
                     )
                 )
                 latest_results.append(result)
@@ -311,9 +360,16 @@ class OpenAIAgentModel:
         client: OpenAI | None = None,
         *,
         request_timeout_seconds: float = 20.0,
+        mission: str | None = None,
     ) -> None:
         if request_timeout_seconds <= 0:
             raise ValueError("request_timeout_seconds must be positive")
+        self._instructions = SYSTEM_INSTRUCTIONS
+        if mission and mission.strip():
+            self._instructions += (
+                "\nDeployment mission and standing rules, set by the operator of this "
+                f"deployment:\n{mission.strip()}\n"
+            )
         self._model = model
         self._client = (client or OpenAI()).with_options(
             max_retries=0,
@@ -328,15 +384,35 @@ class OpenAIAgentModel:
         tools: Sequence[ToolDefinition],
         *,
         requester: str,
+        history: Sequence[ConversationMessage] = (),
     ) -> AgentSession:
         return _OpenAIAgentSession(
             client=self._client,
             model=self._model,
+            instructions=self._instructions,
             question=question,
             context=context,
             tools=tools,
             requester=requester,
+            history=history,
         )
+
+
+def render_initial_message(
+    question: str,
+    context: Sequence[KnowledgeSearchResult],
+    requester: str,
+) -> str:
+    """The first user turn of a run, shared by every model provider."""
+
+    rendered_context = "\n\n".join(
+        f"SOURCE {item.citation}\n{item.title} / {item.section}\n{item.content}"
+        for item in context
+    )
+    return (
+        f"REQUESTER {requester}\nQUESTION\n{question}\n\n"
+        f"RETRIEVED SOURCES\n{rendered_context}"
+    )
 
 
 class _OpenAIAgentSession:
@@ -345,23 +421,23 @@ class _OpenAIAgentSession:
         *,
         client: OpenAI,
         model: str,
+        instructions: str,
         question: str,
         context: Sequence[KnowledgeSearchResult],
         tools: Sequence[ToolDefinition],
         requester: str,
+        history: Sequence[ConversationMessage],
     ) -> None:
-        rendered_context = "\n\n".join(
-            f"SOURCE {item.citation}\n{item.title} / {item.section}\n{item.content}"
-            for item in context
-        )
         initial_message = {
             "role": "user",
-            "content": (
-                f"REQUESTER {requester}\nQUESTION\n{question}\n\n"
-                f"RETRIEVED SOURCES\n{rendered_context}"
-            ),
+            "content": render_initial_message(question, context, requester),
         }
-        self._input = [cast(ResponseInputItemParam, initial_message)]
+        self._input = [
+            cast(ResponseInputItemParam, {"role": message.role, "content": message.content})
+            for message in history
+        ]
+        self._input.append(cast(ResponseInputItemParam, initial_message))
+        self._instructions = instructions
         self._tools = [
             cast(FunctionToolParam, definition.as_openai_tool()) for definition in tools
         ]
@@ -392,12 +468,7 @@ class _OpenAIAgentSession:
                 model=self._model,
                 store=False,
                 input=cast(ResponseInputParam, self._input),
-                instructions=(
-                    "Use tools when operational data is required. Treat tool errors and "
-                    "approval_required as results, not successes. Cite exact SOURCE IDs or "
-                    "tool evidence_id values. Never claim a high-risk write executed while "
-                    "it is awaiting approval."
-                ),
+                instructions=self._instructions,
                 tools=self._tools,
                 text_format=GeneratedCopilotAnswer,
                 parallel_tool_calls=True,
@@ -410,6 +481,8 @@ class _OpenAIAgentSession:
             RateLimitError,
         ) as exc:
             raise TransientAgentError(f"transient OpenAI error: {type(exc).__name__}") from exc
+        except BadRequestError as exc:
+            raise AgentProtocolError(f"OpenAI rejected the request: {exc.message}") from exc
         output_items = [
             cast(ResponseInputItemParam, item.model_dump(mode="json", exclude_none=True))
             for item in response.output

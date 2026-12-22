@@ -136,3 +136,26 @@
 - Retry behavior: An idempotent replay returns the original business result and does not create another audit event.
 - Reason: A successful business write without its audit record, or an audit record for a rolled-back write, would produce an unreliable evidence trail. One transaction preserves the invariant.
 - Tradeoff: Static API keys are adequate for a controlled portfolio deployment, but production still needs managed identity, rotation, scoped service accounts, and an external append-only sink.
+
+## ADR-020: One conversational entry point with an explicit status
+
+- Status: Accepted
+- Problem: `/copilot/ask` (knowledge only) and `/copilot/agent` (tools, key required) split one job across two endpoints, every request started from nothing, users had to know exact store/SKU IDs, approvals could not be found or followed up, and any failure discarded the whole turn.
+- Decision: Add `POST /copilot/chat` with a server-side conversation (owned by the caller, bounded size and lifetime) and a single `status` of `answered`, `needs_approval`, `needs_more_info` or `failed`. Without a model or an API key the same endpoint answers from the procedures only. Failures keep the tool results gathered so far. Approvals decided between turns are reported back to the model on the next turn. The old endpoints stay for compatibility.
+- Tools: Add discovery tools (`find_stores`, `find_skus`, `list_store_devices`, `get_recent_device_events`), just-in-time `search_knowledge`, and `review_store_health`. Write tools no longer ask the model for `request_id`; the gateway derives it from the conversation and call ID.
+- Strict schemas: Model-facing schemas are generated to meet OpenAI strict function calling (all properties required, optional values nullable). Before this, `set_price.currency` had a default and was not required, which strict mode rejects for the whole request.
+- Tradeoff: Conversation memory is process-local. A multi-instance deployment needs it behind the repository boundary.
+
+## ADR-021: A proactive, rule-based store patrol and a "needs you" inbox
+
+- Status: Accepted
+- Positioning: Claude Code and Codex are developer-initiated, one-task-at-a-time coding sessions. This Copilot's value is store operations: noticing problems on its own and routing decisions to the right role. The design borrows Orca's (stablyai/orca) bot ideas: a standing mission, scheduled patrols, P0/P1/P2 triage, a single place for items that need a person, and several options with a stated recommendation for every decision.
+- Decision: `triage_stores` applies thresholds from the Refrigeration Unit Manual v1 without a language model, so it is cheap to schedule and reproducible. `GET /copilot/inbox` merges findings with the pending approvals the caller's role can decide; `smart-retail-patrol --fail-on-p0` runs it from cron. `SMART_RETAIL_COPILOT_MISSION` adds deployment-specific standing rules to the agent instructions.
+- Limitation: Patrol rules cover temperature devices and device status only. Inventory-risk findings from analytics runs and push notifications (Slack, SMS) are the next steps.
+
+## ADR-022: The agent runs on OpenAI or Claude, chosen by environment variable
+
+- Status: Accepted
+- Decision: `AgentModel` stays the only seam. `OpenAIAgentModel` (Responses API) and `ClaudeAgentModel` (Anthropic Messages API) both send strict tool schemas built by `strict_tool_schema` and return the same `GeneratedCopilotAnswer`, so the runner, approvals, grounding checks and evaluations do not change. `SMART_RETAIL_LLM_PROVIDER` selects the provider; without it the provider follows the API key that is present, OpenAI first, so existing deployments keep their behaviour.
+- Claude specifics: thinking stays adaptive and `ANTHROPIC_EFFORT` (default `medium`) sets depth; assistant turns are replayed unchanged; `schema_enforcement_failed` is retried by the runner, while `refusal` and `max_tokens` end the run without running tools; Anthropic's server-side fallback is enabled so a declined request is retried on the default fallback model.
+- Consequence: Strict schemas keep only keywords both providers accept (lengths, ranges and patterns are enforced by Pydantic when a call arrives). Docker Compose passes the provider variables to the API container. Cost estimates use `SMART_RETAIL_*_COST_PER_MILLION_USD`, with the older `OPENAI_*` names still accepted.

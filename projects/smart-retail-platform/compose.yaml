@@ -29,6 +29,17 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg://smart_retail:local-development-only@db:5432/smart_retail
       SMART_RETAIL_API_KEYS: ${SMART_RETAIL_API_KEYS:-}
+      # Model access for the Copilot agent. Compose reads these from your shell or from a
+      # .env file next to this one; leave them unset for knowledge-only mode.
+      SMART_RETAIL_LLM_PROVIDER: ${SMART_RETAIL_LLM_PROVIDER:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      ANTHROPIC_MODEL: ${ANTHROPIC_MODEL:-}
+      ANTHROPIC_EFFORT: ${ANTHROPIC_EFFORT:-}
+      SMART_RETAIL_COPILOT_MISSION: ${SMART_RETAIL_COPILOT_MISSION:-}
+      SMART_RETAIL_INPUT_COST_PER_MILLION_USD: ${SMART_RETAIL_INPUT_COST_PER_MILLION_USD:-}
+      SMART_RETAIL_OUTPUT_COST_PER_MILLION_USD: ${SMART_RETAIL_OUTPUT_COST_PER_MILLION_USD:-}
     depends_on:
       migrate:
         condition: service_completed_successfully

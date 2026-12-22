@@ -5,13 +5,14 @@ import json
 import os
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from pathlib import Path
 from typing import cast
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
-from smart_retail.copilot.agent import AgentModel, AgentRunner, ModelCostRates, OpenAIAgentModel
+from smart_retail.copilot.agent import AgentModel, AgentRunner, ModelCostRates
+from smart_retail.copilot.providers import agent_model_from_environment, cost_rates_from_environment
 from smart_retail.copilot.tools import ToolStatus
 from smart_retail.domain import (
     Device,
@@ -229,40 +230,34 @@ def _mean(values: Sequence[bool]) -> float:
     return sum(values) / len(values) if values else 0.0
 
 
-def _cost_rates_from_environment() -> ModelCostRates | None:
-    input_rate = os.getenv("OPENAI_INPUT_COST_PER_MILLION_USD")
-    output_rate = os.getenv("OPENAI_OUTPUT_COST_PER_MILLION_USD")
-    if input_rate is None and output_rate is None:
-        return None
-    if input_rate is None or output_rate is None:
-        raise ValueError("both OpenAI cost-rate environment variables must be configured")
-    try:
-        return ModelCostRates(Decimal(input_rate), Decimal(output_rate))
-    except InvalidOperation as error:
-        raise ValueError("OpenAI cost-rate environment variables must be decimals") from error
-
-
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run live end-to-end Copilot Agent evaluation")
     parser.add_argument("dataset", type=Path)
     parser.add_argument("knowledge_manifest", type=Path)
     parser.add_argument("--dataset-version", default="copilot_live_agent_v1")
-    parser.add_argument("--model", default=os.getenv("OPENAI_MODEL", "gpt-5.6-luna"))
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="model name; defaults to OPENAI_MODEL or ANTHROPIC_MODEL for the chosen provider",
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
-    if not os.getenv("OPENAI_API_KEY"):
-        raise SystemExit("OPENAI_API_KEY is required for live Agent evaluation")
+    model = agent_model_from_environment(os.environ, model=cast(str | None, args.model))
+    if model is None:
+        raise SystemExit(
+            "Set OPENAI_API_KEY or ANTHROPIC_API_KEY (or SMART_RETAIL_LLM_PROVIDER) "
+            "for live Agent evaluation"
+        )
     cases = load_live_agent_cases(cast(Path, args.dataset))
-    model_name = cast(str, args.model)
     result = evaluate_live_agent(
         cases,
         cast(Path, args.knowledge_manifest),
-        OpenAIAgentModel(model_name),
+        model,
         dataset_version=cast(str, args.dataset_version),
-        cost_rates=_cost_rates_from_environment(),
+        cost_rates=cost_rates_from_environment(os.environ),
     )
     output = asdict(result)
     output["pass_rate"] = result.pass_rate

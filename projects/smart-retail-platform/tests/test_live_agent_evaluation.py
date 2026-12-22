@@ -9,7 +9,7 @@ from smart_retail.copilot.live_evaluation import (
     evaluate_live_agent,
     load_live_agent_cases,
 )
-from smart_retail.copilot.models import GeneratedCopilotAnswer
+from smart_retail.copilot.models import ConversationMessage, GeneratedCopilotAnswer
 from smart_retail.copilot.tools import (
     ToolDefinition,
     ToolExecutionResult,
@@ -54,8 +54,9 @@ class _InventoryModel:
         tools: Sequence[ToolDefinition],
         *,
         requester: str,
+        history: Sequence[ConversationMessage] = (),
     ) -> AgentSession:
-        del question, context, tools, requester
+        del question, context, tools, requester, history
         return _InventorySession()
 
 

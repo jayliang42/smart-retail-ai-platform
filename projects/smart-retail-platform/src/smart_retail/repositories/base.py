@@ -9,6 +9,7 @@ from smart_retail.analytics.results import AnalyticsRun
 from smart_retail.domain import (
     ActorRole,
     ApprovalRequest,
+    ApprovalStatus,
     AuditActor,
     Device,
     DeviceEvent,
@@ -53,6 +54,16 @@ class RetailRepository(Protocol):
 
     def get_device(self, device_id: str) -> Device | None: ...
 
+    def find_stores(self, query: str | None, *, limit: int) -> list[Store]:
+        """Return stores whose ID or name contains ``query`` (case-insensitive)."""
+        ...
+
+    def find_skus(self, query: str | None, *, limit: int) -> list[Sku]:
+        """Return SKUs whose ID or name contains ``query`` (case-insensitive)."""
+        ...
+
+    def list_store_devices(self, store_id: str, *, limit: int) -> list[Device]: ...
+
     def record_device_event(
         self, event: DeviceEvent, *, actor: AuditActor | None = None
     ) -> DeviceEventRecord: ...
@@ -85,6 +96,16 @@ class RetailRepository(Protocol):
     def create_approval(self, approval: ApprovalRequest) -> ApprovalRequest: ...
 
     def get_approval(self, approval_id: str) -> ApprovalRequest | None: ...
+
+    def list_approvals(
+        self,
+        *,
+        status: ApprovalStatus | None,
+        tool_names: Sequence[str] | None,
+        limit: int,
+    ) -> list[ApprovalRequest]:
+        """Return approvals newest first, optionally filtered by status and tool."""
+        ...
 
     def decide_approval(
         self,
