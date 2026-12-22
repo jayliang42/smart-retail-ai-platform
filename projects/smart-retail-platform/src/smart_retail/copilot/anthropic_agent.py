@@ -30,6 +30,7 @@ from anthropic.types.beta import (
     BetaContentBlockParam,
     BetaMessage,
     BetaMessageParam,
+    BetaOutputConfigParam,
     BetaToolParam,
     BetaToolResultBlockParam,
 )
@@ -92,7 +93,10 @@ class ClaudeAgentModel:
                 "\nDeployment mission and standing rules, set by the operator of this "
                 f"deployment:\n{mission.strip()}\n"
             )
-        self._answer_schema = strict_tool_schema(GeneratedCopilotAnswer)
+        self._output_config: BetaOutputConfigParam = {
+            "effort": self._effort,
+            "format": {"type": "json_schema", "schema": strict_tool_schema(GeneratedCopilotAnswer)},
+        }
         self.name = f"anthropic_messages_agent:{model}"
 
     def start(
@@ -104,9 +108,12 @@ class ClaudeAgentModel:
         requester: str,
         history: Sequence[ConversationMessage] = (),
     ) -> AgentSession:
-        messages: list[BetaMessageParam] = [
-            {"role": message.role, "content": message.content} for message in history
-        ]
+        messages: list[BetaMessageParam] = []
+        for message in history:
+            if message.role == "user":
+                messages.append({"role": "user", "content": message.content})
+            else:
+                messages.append({"role": "assistant", "content": message.content})
         messages.append(
             {"role": "user", "content": render_initial_message(question, context, requester)}
         )
@@ -126,10 +133,7 @@ class ClaudeAgentModel:
                     messages=messages,
                     tools=tools,
                     thinking={"type": "adaptive"},
-                    output_config={
-                        "effort": self._effort,
-                        "format": {"type": "json_schema", "schema": self._answer_schema},
-                    },
+                    output_config=self._output_config,
                     betas=[_FALLBACK_BETA],
                     fallbacks="default",
                 )
@@ -140,10 +144,7 @@ class ClaudeAgentModel:
                 messages=messages,
                 tools=tools,
                 thinking={"type": "adaptive"},
-                output_config={
-                    "effort": self._effort,
-                    "format": {"type": "json_schema", "schema": self._answer_schema},
-                },
+                output_config=self._output_config,
             )
         except (
             APIConnectionError,
