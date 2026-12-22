@@ -683,6 +683,8 @@ def create_app(
                 title=finding.title,
                 detail=finding.detail,
                 store_id=finding.store_id,
+                device_id=finding.device_id,
+                sku=finding.sku,
                 reference=finding.reference,
                 evidence=finding.evidence,
                 options=tuple(

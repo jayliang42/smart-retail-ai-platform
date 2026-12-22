@@ -135,6 +135,10 @@ class RetailRepository(Protocol):
 
     def get_analytics_run(self, run_id: str) -> AnalyticsRun | None: ...
 
+    def latest_analytics_run(self) -> AnalyticsRun | None:
+        """The most recently created analytics run, or ``None`` when there is none."""
+        ...
+
     def list_inventory_anomalies(
         self,
         run_id: str,

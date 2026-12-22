@@ -8,6 +8,8 @@ from typing import ClassVar, Protocol, cast
 from scipy.sparse import csr_matrix
 from sklearn.feature_extraction.text import HashingVectorizer
 
+from smart_retail.knowledge.glossary import expand_query
+
 EMBEDDING_DIMENSIONS = 256
 
 
@@ -19,7 +21,11 @@ class EmbeddingProvider(Protocol):
 
 
 class HashingEmbeddingProvider:
-    """Offline lexical vectors for deterministic tests and local development."""
+    """Offline lexical vectors for deterministic tests and local development.
+
+    Chinese text is expanded with English glossary terms first, so Chinese questions can
+    match the English procedures; English text embeds exactly as before.
+    """
 
     dimensions = EMBEDDING_DIMENSIONS
     name: ClassVar[str] = "sklearn_hashing_v1"
@@ -35,7 +41,8 @@ class HashingEmbeddingProvider:
     def embed_texts(self, texts: Sequence[str]) -> list[tuple[float, ...]]:
         if not texts:
             return []
-        matrix = cast(csr_matrix, self._vectorizer.transform(texts))
+        expanded = [expand_query(text) for text in texts]
+        matrix = cast(csr_matrix, self._vectorizer.transform(expanded))
         rows = cast(list[list[float]], matrix.toarray().tolist())
         return [tuple(row) for row in rows]
 
