@@ -43,7 +43,6 @@ from smart_retail.knowledge.embedding import EmbeddingProvider
 from smart_retail.repositories.base import RetailRepository
 from smart_retail.security import Principal
 
-
 _UNDECIDED = frozenset(
     {ApprovalStatus.PENDING, ApprovalStatus.APPROVED, ApprovalStatus.EXECUTING}
 )
