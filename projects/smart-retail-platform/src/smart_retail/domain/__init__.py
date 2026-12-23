@@ -2,6 +2,7 @@
 
 from smart_retail.domain.approvals import ActorRole, ApprovalRequest, ApprovalStatus
 from smart_retail.domain.audit import AuditActor, OperationAuditEvent
+from smart_retail.domain.conversations import Conversation, ConversationMessage
 from smart_retail.domain.devices import (
     Device,
     DeviceEvent,
@@ -31,6 +32,8 @@ __all__ = [
     "ApprovalRequest",
     "ApprovalStatus",
     "AuditActor",
+    "Conversation",
+    "ConversationMessage",
     "Device",
     "DeviceEvent",
     "DeviceEventRecord",

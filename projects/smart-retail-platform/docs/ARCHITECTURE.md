@@ -51,6 +51,25 @@ flowchart LR
   allowing one request to be reconstructed from JSON events without logging tool arguments or API
   secrets.
 
+## Conversation storage
+
+- With `DATABASE_URL`, conversations are rows in `copilot_conversations`: the owner's actor ID
+  (`anonymous` without a key), the last 20 messages as plain text, and the IDs of approvals still
+  to be reported. Whatever people type is therefore data at rest and is included in database
+  backups. Without `DATABASE_URL` it stays in the memory of one API process.
+- A conversation expires 12 hours after its last activity and is unreadable from then on. The next
+  chat request from anyone deletes all expired rows. On an API that receives no chat requests, they
+  stay until one arrives; run `DELETE FROM copilot_conversations WHERE updated_at < now() -
+  interval '12 hours'` on a schedule if you need a strict limit.
+- Each owner keeps at most 500 conversations; the least recently active go first. Callers without a
+  key share one owner, so they cannot push out an authenticated user's conversations.
+- No transaction or connection is held while the model runs. A finished turn is added to the newest
+  stored state in one transaction. Two turns running at once on one conversation do not see each
+  other; both are kept, in the order they finish.
+- A requested approval is saved as soon as the tool call returns, and a decision stays listed as
+  unreported until the turn that reports it is saved. If the API dies mid-turn, the next turn
+  reports the decision again rather than losing it.
+
 ## Runtime paths
 
 The local path uses Docker Compose with a pgvector-enabled PostgreSQL container. The cloud blueprint

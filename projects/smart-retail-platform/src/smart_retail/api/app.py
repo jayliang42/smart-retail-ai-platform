@@ -260,7 +260,9 @@ def create_app(
     app.state.agent_model = agent_model or _default_agent_model()
     app.state.authenticator = authenticator or ApiKeyAuthenticator.from_environment()
     app.state.model_cost_rates = model_cost_rates or _default_cost_rates()
-    app.state.conversations = conversation_store or ConversationStore()
+    app.state.conversations = conversation_store or ConversationStore(
+        app.state.repository
+    )
 
     @app.middleware("http")
     async def observe_request(

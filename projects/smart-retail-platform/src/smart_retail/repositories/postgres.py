@@ -1,6 +1,6 @@
 """SQLAlchemy/PostgreSQL implementation of the retail repository."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, date, datetime
 from decimal import Decimal
 
@@ -8,6 +8,7 @@ from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
     Boolean,
     CheckConstraint,
+    ColumnElement,
     Date,
     DateTime,
     Float,
@@ -19,11 +20,13 @@ from sqlalchemy import (
     String,
     Text,
     create_engine,
+    delete,
     func,
     or_,
     select,
+    update,
 )
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
@@ -35,6 +38,8 @@ from smart_retail.domain import (
     ApprovalRequest,
     ApprovalStatus,
     AuditActor,
+    Conversation,
+    ConversationMessage,
     Device,
     DeviceEvent,
     DeviceEventRecord,
@@ -193,6 +198,20 @@ class ApprovalRequestRow(Base):
     decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     result: Mapped[dict[str, object] | None] = mapped_column(JSONB)
     error: Mapped[str | None] = mapped_column(Text)
+
+
+class ConversationRow(Base):
+    __tablename__ = "copilot_conversations"
+    __table_args__ = (
+        Index("ix_copilot_conversations_owner_updated", "owner", "updated_at"),
+        Index("ix_copilot_conversations_updated_at", "updated_at"),
+    )
+
+    conversation_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner: Mapped[str] = mapped_column(String(128))
+    messages: Mapped[list[dict[str, str]]] = mapped_column(JSONB)
+    pending_approval_ids: Mapped[list[str]] = mapped_column(JSONB)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
 class OperationAuditEventRow(Base):
@@ -835,6 +854,77 @@ class PostgresRetailRepository:
             _update_approval_row(row, completed)
             return completed
 
+    def create_conversation(
+        self,
+        conversation: Conversation,
+        *,
+        active_since: datetime,
+        maximum_per_owner: int,
+    ) -> None:
+        with self._sessions() as session, session.begin():
+            session.execute(insert(ConversationRow).values(_conversation_values(conversation)))
+            _delete_expired_conversations(session, active_since)
+            extras = (
+                select(ConversationRow.conversation_id)
+                .where(
+                    ConversationRow.owner == conversation.owner,
+                    ConversationRow.conversation_id != conversation.conversation_id,
+                )
+                .order_by(
+                    ConversationRow.updated_at.desc(), ConversationRow.conversation_id.desc()
+                )
+                .offset(maximum_per_owner - 1)
+            )
+            _delete_conversations(session, ConversationRow.conversation_id.in_(extras))
+
+    def open_conversation(
+        self,
+        conversation_id: str,
+        owner: str,
+        *,
+        active_since: datetime,
+        now: datetime,
+    ) -> Conversation | None:
+        with self._sessions() as session, session.begin():
+            row = session.scalar(
+                update(ConversationRow)
+                .where(
+                    ConversationRow.conversation_id == _storable_text(conversation_id),
+                    ConversationRow.owner == owner,
+                    ConversationRow.updated_at >= active_since,
+                )
+                .values(updated_at=now)
+                .returning(ConversationRow)
+            )
+            _delete_expired_conversations(session, active_since)
+            return _conversation(row) if row else None
+
+    def update_conversation(
+        self,
+        conversation: Conversation,
+        change: Callable[[Conversation], Conversation],
+    ) -> Conversation:
+        with self._sessions() as session, session.begin():
+            # One upsert both locks the row and restores it if it was removed meanwhile, so
+            # there is no gap in which another instance could delete or change it.
+            row = session.scalars(
+                insert(ConversationRow)
+                .values(_conversation_values(conversation))
+                .on_conflict_do_update(
+                    index_elements=[ConversationRow.conversation_id],
+                    set_={"updated_at": ConversationRow.updated_at},
+                )
+                .returning(ConversationRow)
+            ).one()
+            changed = change(_conversation(row))
+            session.execute(
+                update(ConversationRow)
+                .where(ConversationRow.conversation_id == changed.conversation_id)
+                .values(_conversation_values(changed))
+                .execution_options(synchronize_session=False)
+            )
+            return changed
+
     def save_analytics_run(
         self,
         run: AnalyticsRun,
@@ -1094,6 +1184,60 @@ def _locked_approval(session: Session, approval_id: str) -> ApprovalRequestRow:
     if row is None:
         raise ResourceNotFoundError(f"approval not found: {approval_id}")
     return row
+
+
+def _delete_expired_conversations(session: Session, active_since: datetime) -> None:
+    _delete_conversations(session, ConversationRow.updated_at < active_since)
+
+
+def _delete_conversations(session: Session, condition: ColumnElement[bool]) -> None:
+    """Delete without waiting: rows another transaction is using are left for the next call."""
+
+    unlocked = (
+        select(ConversationRow.conversation_id)
+        .where(condition)
+        .with_for_update(skip_locked=True)
+    )
+    session.execute(
+        delete(ConversationRow)
+        .where(ConversationRow.conversation_id.in_(unlocked))
+        .execution_options(synchronize_session=False)
+    )
+
+
+def _storable_text(text: str) -> str:
+    """Replace the characters PostgreSQL text and JSONB reject: NUL and lone surrogates."""
+
+    return text.replace("\x00", "\ufffd").encode("utf-8", "replace").decode("utf-8")
+
+
+def _conversation_values(conversation: Conversation) -> dict[str, object]:
+    return {
+        "conversation_id": conversation.conversation_id,
+        "owner": conversation.owner,
+        "messages": [
+            {"role": message.role, "content": _storable_text(message.content)}
+            for message in conversation.messages
+        ],
+        "pending_approval_ids": list(conversation.pending_approval_ids),
+        "updated_at": conversation.updated_at,
+    }
+
+
+def _conversation(row: ConversationRow) -> Conversation:
+    return Conversation(
+        conversation_id=row.conversation_id,
+        owner=row.owner,
+        updated_at=row.updated_at,
+        messages=tuple(
+            ConversationMessage(
+                role="user" if message["role"] == "user" else "assistant",
+                content=message["content"],
+            )
+            for message in row.messages
+        ),
+        pending_approval_ids=tuple(row.pending_approval_ids),
+    )
 
 
 def _add_audit_event(

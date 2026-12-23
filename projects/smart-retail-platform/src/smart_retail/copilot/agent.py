@@ -201,11 +201,13 @@ class AgentRunner:
         scope: str = "",
         retrieval_query: str | None = None,
         partial_results: list[ToolExecutionResult] | None = None,
+        on_tool_result: Callable[[ToolExecutionResult], None] | None = None,
     ) -> AgentRunResult:
         """Run one agent turn.
 
         ``partial_results`` lets a caller keep the tool results gathered before a failure, so a
-        conversation can still show what was looked up or created.
+        conversation can still show what was looked up or created. ``on_tool_result`` sees each
+        result at once, for what must be saved even if the process dies before the turn ends.
         """
 
         started_at = self._monotonic()
@@ -279,6 +281,8 @@ class AgentRunner:
                     )
                 )
                 latest_results.append(result)
+                if on_tool_result is not None:
+                    on_tool_result(result)
                 logger.info(
                     json.dumps(
                         {

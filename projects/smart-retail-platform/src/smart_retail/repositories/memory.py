@@ -1,7 +1,7 @@
 """Thread-safe in-memory repository used for fast tests and local exploration."""
 
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from math import sqrt
 from threading import RLock
@@ -14,6 +14,7 @@ from smart_retail.domain import (
     ApprovalRequest,
     ApprovalStatus,
     AuditActor,
+    Conversation,
     Device,
     DeviceEvent,
     DeviceEventRecord,
@@ -78,6 +79,8 @@ class InMemoryRetailRepository:
         self._knowledge_sources: dict[tuple[str, str], KnowledgeSource] = {}
         self._knowledge_chunks: dict[str, KnowledgeChunk] = {}
         self._prices: dict[tuple[str, str], PriceRecord] = {}
+        # Least recently active first.
+        self._conversations: dict[str, Conversation] = {}
         self._price_changes: dict[str, _ProcessedPriceChange] = {}
         self._work_orders: dict[str, _ProcessedWorkOrder] = {}
         self._approvals: dict[str, ApprovalRequest] = {}
@@ -405,6 +408,59 @@ class InMemoryRetailRepository:
                 request_id=request_id,
             )
         )
+
+    def create_conversation(
+        self,
+        conversation: Conversation,
+        *,
+        active_since: datetime,
+        maximum_per_owner: int,
+    ) -> None:
+        with self._lock:
+            self._drop_expired_conversations(active_since)
+            self._put_conversation(conversation)
+            owned = [
+                key
+                for key, item in self._conversations.items()
+                if item.owner == conversation.owner
+            ]
+            for key in owned[:-maximum_per_owner]:
+                del self._conversations[key]
+
+    def open_conversation(
+        self,
+        conversation_id: str,
+        owner: str,
+        *,
+        active_since: datetime,
+        now: datetime,
+    ) -> Conversation | None:
+        with self._lock:
+            self._drop_expired_conversations(active_since)
+            conversation = self._conversations.get(conversation_id)
+            if conversation is None or conversation.owner != owner:
+                return None
+            return self._put_conversation(replace(conversation, updated_at=now))
+
+    def update_conversation(
+        self,
+        conversation: Conversation,
+        change: Callable[[Conversation], Conversation],
+    ) -> Conversation:
+        with self._lock:
+            stored = self._conversations.get(conversation.conversation_id, conversation)
+            return self._put_conversation(change(stored))
+
+    def _put_conversation(self, conversation: Conversation) -> Conversation:
+        self._conversations.pop(conversation.conversation_id, None)
+        self._conversations[conversation.conversation_id] = conversation
+        return conversation
+
+    def _drop_expired_conversations(self, active_since: datetime) -> None:
+        for key in [
+            key for key, item in self._conversations.items() if item.updated_at < active_since
+        ]:
+            del self._conversations[key]
 
     def save_analytics_run(
         self,

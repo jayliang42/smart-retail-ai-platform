@@ -1,6 +1,7 @@
 """Persistence boundary for retail operations and analytics results."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from datetime import datetime
 from typing import Protocol
 
 from smart_retail.analytics.anomalies import InventoryAnomalyResult
@@ -11,6 +12,7 @@ from smart_retail.domain import (
     ApprovalRequest,
     ApprovalStatus,
     AuditActor,
+    Conversation,
     Device,
     DeviceEvent,
     DeviceEventRecord,
@@ -125,6 +127,42 @@ class RetailRepository(Protocol):
         result: dict[str, object] | None,
         error: str | None,
     ) -> ApprovalRequest: ...
+
+    def create_conversation(
+        self,
+        conversation: Conversation,
+        *,
+        active_since: datetime,
+        maximum_per_owner: int,
+    ) -> None:
+        """Store a new conversation, dropping expired ones and the owner's oldest extras."""
+        ...
+
+    def open_conversation(
+        self,
+        conversation_id: str,
+        owner: str,
+        *,
+        active_since: datetime,
+        now: datetime,
+    ) -> Conversation | None:
+        """Mark a conversation as active and return it, dropping expired ones.
+
+        ``None`` means unknown, expired or owned by someone else, without saying which.
+        """
+        ...
+
+    def update_conversation(
+        self,
+        conversation: Conversation,
+        change: Callable[[Conversation], Conversation],
+    ) -> Conversation:
+        """Apply ``change`` to the newest stored state atomically and return the result.
+
+        ``conversation`` is the caller's older copy. It is only used to restore a conversation
+        that was removed while the caller was working on it.
+        """
+        ...
 
     def save_analytics_run(
         self,

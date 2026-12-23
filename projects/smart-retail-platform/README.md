@@ -62,7 +62,9 @@ P0 Dairy case (sensor-1) at store-1 has been above 5°C for 16 minutes
 
 - Name stores, products and devices in plain words. The agent looks up the IDs itself and asks
   when several match.
-- Send `conversation_id` from the last reply to continue a conversation.
+- Send `conversation_id` from the last reply to continue a conversation. With `DATABASE_URL`,
+  conversations are stored in PostgreSQL, so they survive a restart and any API instance can
+  continue them. See [what is stored and for how long](docs/ARCHITECTURE.md#conversation-storage).
 - Every reply has a `status`: `answered`, `needs_approval`, `needs_more_info` or `failed`.
 - Price and inventory changes wait for an approver. `GET /approvals` lists the ones your role can
   decide; after a decision, the next chat turn tells the agent what happened.
@@ -299,11 +301,11 @@ local inspection. Docker runs the one-shot `migrate` service first and starts th
 
 The application image runs as the non-root `appuser` user. The database image includes pgvector.
 
-Run the PostgreSQL integration test while the database container is running:
+Run the PostgreSQL integration tests while the database container is running:
 
 ```bash
 TEST_DATABASE_URL='postgresql+psycopg://smart_retail:local-development-only@localhost:5432/smart_retail' \
-  .venv/bin/pytest tests/test_postgres_repository.py
+  .venv/bin/pytest tests/test_postgres_repository.py tests/test_conversation_persistence.py
 ```
 
 ## Database migrations

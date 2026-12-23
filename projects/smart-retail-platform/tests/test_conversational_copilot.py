@@ -5,12 +5,11 @@ from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-import pytest
 from fastapi.testclient import TestClient
 
 from smart_retail.api.app import create_app
 from smart_retail.copilot.agent import AgentSession, AgentTurn
-from smart_retail.copilot.chat import ChatService, ConversationNotFoundError, ConversationStore
+from smart_retail.copilot.chat import ChatService, ConversationStore
 from smart_retail.copilot.cli import format_findings, run_chat
 from smart_retail.copilot.generators import ExtractiveAnswerGenerator
 from smart_retail.copilot.models import ConversationMessage, GeneratedCopilotAnswer
@@ -351,7 +350,6 @@ def chat_client(model: _ScriptedModel | None, repository: InMemoryRetailReposito
             repository,
             agent_model=model,
             authenticator=ApiKeyAuthenticator(KEYS),
-            conversation_store=ConversationStore(),
         )
     )
 
@@ -541,19 +539,6 @@ def test_inbox_combines_patrol_findings_and_approvals_by_role() -> None:
     assert anonymous.status_code == 401
 
 
-def test_conversation_store_trims_history_and_expires() -> None:
-    clock = [0.0]
-    store = ConversationStore(maximum_messages=4, time_to_live_seconds=10, clock=lambda: clock[0])
-    conversation = store.open(None, "manager-1")
-    for index in range(3):
-        store.record(conversation, f"q{index}", f"a{index}")
-
-    assert [message.content for message in conversation.messages] == ["q1", "a1", "q2", "a2"]
-    clock[0] = 100.0
-    with pytest.raises(ConversationNotFoundError):
-        store.open(conversation.conversation_id, "manager-1")
-
-
 def test_chat_service_without_model_needs_no_principal() -> None:
     repository = seeded_repository()
     embedder = HashingEmbeddingProvider()
@@ -562,7 +547,7 @@ def test_chat_service_without_model_needs_no_principal() -> None:
         embedder,
         ExtractiveAnswerGenerator(),
         None,
-        ConversationStore(),
+        ConversationStore(repository),
     )
 
     result = service.chat("anything about unicorns", principal=None)

@@ -5,6 +5,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from smart_retail.domain import ConversationMessage as ConversationMessage
+
 
 class GeneratedCopilotAnswer(BaseModel):
     """Strict model-facing output; citations must be validated against retrieved context."""
@@ -33,11 +35,3 @@ class CopilotAnswer:
     insufficient_evidence: bool
     provider: str
     retrieved_chunks: int
-
-
-@dataclass(frozen=True, slots=True)
-class ConversationMessage:
-    """One earlier message in a Copilot conversation, replayed to the model as context."""
-
-    role: Literal["user", "assistant"]
-    content: str
