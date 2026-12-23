@@ -1,6 +1,7 @@
 """SQLAlchemy/PostgreSQL implementation of the retail repository."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Generator, Sequence
+from contextlib import contextmanager
 from datetime import UTC, date, datetime
 from decimal import Decimal
 
@@ -27,7 +28,8 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy.dialects.postgresql import JSONB, insert
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, InterfaceError, OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
 from smart_retail.analytics.anomalies import InventoryAnomalyResult
@@ -63,6 +65,7 @@ from smart_retail.repositories.base import (
     IdempotencyConflictError,
     ResourceAlreadyExistsError,
     ResourceNotFoundError,
+    StorageUnavailableError,
 )
 
 
@@ -401,10 +404,23 @@ def _acquire_transaction_lock(session: Session, lock_key: str) -> None:
     )
 
 
+@contextmanager
+def _translate_storage_errors() -> Generator[None]:
+    """Report connection trouble as a repository error; SQL and data mistakes stay visible."""
+
+    try:
+        yield
+    except (OperationalError, InterfaceError, PoolTimeoutError) as error:
+        raise StorageUnavailableError("the database is unavailable") from error
+
+
 def build_session_factory(database_url: str) -> sessionmaker[Session]:
     """Create database sessions; schema changes are owned by Alembic migrations."""
 
-    engine = create_engine(normalize_database_url(database_url), pool_pre_ping=True)
+    # Parameters can hold conversation text, which must not reach logs through error messages.
+    engine = create_engine(
+        normalize_database_url(database_url), pool_pre_ping=True, hide_parameters=True
+    )
     return sessionmaker(engine, expire_on_commit=False)
 
 
@@ -790,7 +806,7 @@ class PostgresRetailRepository:
         return approval
 
     def get_approval(self, approval_id: str) -> ApprovalRequest | None:
-        with self._sessions() as session:
+        with _translate_storage_errors(), self._sessions() as session:
             row = session.get(ApprovalRequestRow, approval_id)
             return _approval_request(row) if row else None
 
@@ -904,7 +920,7 @@ class PostgresRetailRepository:
         conversation: Conversation,
         change: Callable[[Conversation], Conversation],
     ) -> Conversation:
-        with self._sessions() as session, session.begin():
+        with _translate_storage_errors(), self._sessions() as session, session.begin():
             # One upsert both locks the row and restores it if it was removed meanwhile, so
             # there is no gap in which another instance could delete or change it.
             row = session.scalars(

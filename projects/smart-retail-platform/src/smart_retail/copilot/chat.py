@@ -12,6 +12,8 @@ When no model is configured, or the caller has no API key, the same endpoint ans
 knowledge base only (``knowledge_only`` mode) instead of failing.
 """
 
+import json
+import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -43,9 +45,16 @@ from smart_retail.domain import (
     ConversationMessage,
 )
 from smart_retail.knowledge.embedding import EmbeddingProvider
-from smart_retail.repositories.base import RetailRepository
+from smart_retail.observability import current_request_id
+from smart_retail.repositories.base import RetailRepository, StorageUnavailableError
 from smart_retail.security import Principal
 
+logger = logging.getLogger(__name__)
+
+_NOT_SAVED = (
+    "This turn could not be saved to the conversation, so later messages will not remember it. "
+    "Any change or request it reports was made; do not send it again."
+)
 _UNDECIDED = frozenset(
     {ApprovalStatus.PENDING, ApprovalStatus.APPROVED, ApprovalStatus.EXECUTING}
 )
@@ -165,10 +174,15 @@ class ConversationStore:
             requested_approval_ids=requested_approval_ids,
         )
 
-    def track_approval(self, conversation: Conversation, approval_id: str) -> None:
-        """Save a requested approval at once, in case the turn never finishes."""
+    def track_approval(self, conversation: Conversation, approval_id: str) -> Conversation:
+        """Save a requested approval at once, in case the turn never finishes.
+
+        Returns the caller's copy with the approval added, not the newest state.
+        """
 
         self._update(conversation, requested_approval_ids=(approval_id,))
+        pending = dict.fromkeys((*conversation.pending_approval_ids, approval_id))
+        return replace(conversation, pending_approval_ids=tuple(pending))
 
     def _update(
         self,
@@ -219,24 +233,55 @@ class ChatService:
     ) -> ChatResult:
         owner = principal.actor_id if principal else "anonymous"
         conversation = self._conversations.open(conversation_id, owner)
-        updates, settled = self._approval_updates(conversation)
+        updates, settled, waiting = self._approval_updates(conversation)
+        unsaved: list[str] = []
+
+        def track_approval(tool_result: ToolExecutionResult) -> None:
+            nonlocal conversation
+            approval_id = tool_result.approval_id
+            if approval_id is None:
+                return
+            # Asked for again in this turn, so its outcome is news once more.
+            if approval_id in settled:
+                settled.remove(approval_id)
+            try:
+                conversation = self._conversations.track_approval(conversation, approval_id)
+            except StorageUnavailableError as error:
+                _log_storage_failure("track_approval", conversation, error)
+                unsaved.append(approval_id)
 
         if self._model is None or principal is None:
             result = self._knowledge_only(conversation, message, updates, principal, top_k)
         else:
-            result = self._agent_turn(conversation, message, updates, principal, self._model, top_k)
+            result = self._agent_turn(
+                conversation, message, updates, principal, self._model, top_k, track_approval
+            )
         # Reported outcomes are only dropped here, with the finished turn: if the process dies
         # before this, the next turn reports them again.
-        recorded = self._conversations.record(
-            conversation,
-            message,
-            result.message,
-            settled_approval_ids=settled,
-            requested_approval_ids=[
-                item.approval_id for item in result.tool_results if item.approval_id is not None
-            ],
-        )
-        return replace(result, pending_approvals=self._pending(recorded))
+        try:
+            recorded = self._conversations.record(
+                conversation,
+                message,
+                result.message,
+                settled_approval_ids=settled,
+                # Only those not saved yet: a parallel turn may already have reported the others.
+                requested_approval_ids=unsaved,
+            )
+        except StorageUnavailableError as error:
+            # The turn may already have changed something, so failing it here would invite a
+            # retry that does it twice. Saving again is no better: the first try may have worked.
+            _log_storage_failure("record", conversation, error)
+            return replace(
+                result,
+                pending_approvals=_known_pending(waiting, result.tool_results),
+                notice=f"{result.notice} {_NOT_SAVED}" if result.notice else _NOT_SAVED,
+            )
+        try:
+            pending = self._pending(recorded.pending_approval_ids)
+        except StorageUnavailableError as error:
+            _log_storage_failure("list_pending", conversation, error)
+            pending = _known_pending(waiting, result.tool_results)
+        return replace(result, pending_approvals=pending)
 
     def _knowledge_only(
         self,
@@ -283,6 +328,7 @@ class ChatService:
         principal: Principal,
         model: AgentModel,
         top_k: int,
+        track_approval: Callable[[ToolExecutionResult], None],
     ) -> ChatResult:
         prompt = message
         if updates:
@@ -291,11 +337,6 @@ class ChatService:
                 f"UPDATES SINCE YOUR LAST REPLY\n{update_lines}\n\nUSER MESSAGE\n{message}"
             )
         partial: list[ToolExecutionResult] = []
-
-        def track_approval(result: ToolExecutionResult) -> None:
-            if result.approval_id is not None:
-                self._conversations.track_approval(conversation, result.approval_id)
-
         try:
             run = AgentRunner(
                 self._repository,
@@ -367,40 +408,72 @@ class ChatService:
             notice=None,
         )
 
-    def _approval_updates(self, conversation: Conversation) -> tuple[list[str], list[str]]:
+    def _approval_updates(
+        self, conversation: Conversation
+    ) -> tuple[list[str], list[str], tuple[PendingApproval, ...]]:
         """Describe approvals decided since the last turn, so the agent can carry on.
 
-        Also returns the IDs that need no more tracking once this turn is recorded.
+        Also returns the IDs that need no more tracking once this turn is recorded, and the
+        approvals still waiting.
         """
 
         updates: list[str] = []
         settled: list[str] = []
+        waiting: list[PendingApproval] = []
         for approval_id in conversation.pending_approval_ids:
             approval = self._repository.get_approval(approval_id)
             if approval is not None and approval.status in _UNDECIDED:
+                waiting.append(_pending_approval(approval))
                 continue
             settled.append(approval_id)
             if approval is not None:
                 updates.append(_describe_outcome(approval))
-        return updates, settled
+        return updates, settled, tuple(waiting)
 
-    def _pending(self, conversation: Conversation) -> tuple[PendingApproval, ...]:
-        pending: list[PendingApproval] = []
-        for approval_id in conversation.pending_approval_ids:
-            approval = self._repository.get_approval(approval_id)
-            if approval is None:
-                continue
-            pending.append(
-                PendingApproval(
-                    approval_id=approval.approval_id,
-                    summary=describe_approval(approval),
-                    status=approval.status,
-                    approver_roles=tuple(
-                        role.value for role in approver_roles(approval.tool_name)
-                    ),
-                )
+    def _pending(self, approval_ids: Sequence[str]) -> tuple[PendingApproval, ...]:
+        approvals = (self._repository.get_approval(approval_id) for approval_id in approval_ids)
+        return tuple(_pending_approval(item) for item in approvals if item is not None)
+
+
+def _pending_approval(approval: ApprovalRequest) -> PendingApproval:
+    return PendingApproval(
+        approval_id=approval.approval_id,
+        summary=describe_approval(approval),
+        status=approval.status,
+        approver_roles=tuple(role.value for role in approver_roles(approval.tool_name)),
+    )
+
+
+def _known_pending(
+    waiting: Sequence[PendingApproval], tool_results: Sequence[ToolExecutionResult]
+) -> tuple[PendingApproval, ...]:
+    """What this turn already knows is pending, for when the storage cannot be read."""
+
+    known = {item.approval_id: item for item in waiting}
+    for result in tool_results:
+        if result.approval_id is not None and result.approval_id not in known:
+            known[result.approval_id] = PendingApproval(
+                approval_id=result.approval_id,
+                summary=str((result.output or {}).get("summary", result.name)),
+                status=ApprovalStatus.PENDING,
+                approver_roles=tuple(role.value for role in approver_roles(result.name)),
             )
-        return tuple(pending)
+    return tuple(known.values())
+
+
+def _log_storage_failure(step: str, conversation: Conversation, error: Exception) -> None:
+    logger.error(
+        json.dumps(
+            {
+                "event": "copilot_conversation_storage_failed",
+                "request_id": current_request_id(),
+                "conversation_id": conversation.conversation_id,
+                "step": step,
+                "error_type": type(error.__cause__ or error).__name__,
+            },
+            sort_keys=True,
+        )
+    )
 
 
 def _describe_outcome(approval: ApprovalRequest) -> str:

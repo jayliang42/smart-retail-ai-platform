@@ -45,6 +45,13 @@ class IdempotencyConflictError(RepositoryError):
     """Raised when a request ID is reused with a different payload."""
 
 
+class StorageUnavailableError(RepositoryError):
+    """Raised when the storage could not be reached or dropped the connection.
+
+    The change may or may not have been applied, so only an idempotent call is safe to repeat.
+    """
+
+
 class RetailRepository(Protocol):
     """Operations required by the current API use cases."""
 
@@ -97,7 +104,9 @@ class RetailRepository(Protocol):
 
     def create_approval(self, approval: ApprovalRequest) -> ApprovalRequest: ...
 
-    def get_approval(self, approval_id: str) -> ApprovalRequest | None: ...
+    def get_approval(self, approval_id: str) -> ApprovalRequest | None:
+        """Return an approval; raises ``StorageUnavailableError`` when it cannot be read."""
+        ...
 
     def list_approvals(
         self,
@@ -160,7 +169,8 @@ class RetailRepository(Protocol):
         """Apply ``change`` to the newest stored state atomically and return the result.
 
         ``conversation`` is the caller's older copy. It is only used to restore a conversation
-        that was removed while the caller was working on it.
+        that was removed while the caller was working on it. Raises ``StorageUnavailableError``
+        when the change could not be saved.
         """
         ...
 

@@ -9,11 +9,12 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from threading import Barrier
+from threading import Barrier, Event
 from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, event, func, select, text
 
 from smart_retail.api.app import create_app
 from smart_retail.copilot.agent import AgentSession, AgentTurn
@@ -35,7 +36,13 @@ from smart_retail.domain import ActorRole, Conversation, ConversationMessage, Sk
 from smart_retail.knowledge.embedding import HashingEmbeddingProvider
 from smart_retail.knowledge.models import KnowledgeSearchResult
 from smart_retail.repositories import InMemoryRetailRepository, RetailRepository
-from smart_retail.repositories.postgres import PostgresRetailRepository, build_session_factory
+from smart_retail.repositories.base import StorageUnavailableError
+from smart_retail.repositories.postgres import (
+    ApprovalRequestRow,
+    PostgresRetailRepository,
+    WorkOrderRow,
+    build_session_factory,
+)
 from smart_retail.security import ApiKeyAuthenticator, Principal
 
 DATABASE_URL = os.getenv("TEST_DATABASE_URL")
@@ -377,6 +384,246 @@ def test_conversations_under_parallel_load_do_not_deadlock(
     with ThreadPoolExecutor(max_workers=8) as executor:
         for future in [executor.submit(work, worker) for worker in range(8)]:
             future.result(timeout=30)
+
+
+@pytest.mark.parametrize("evicted", [False, True])
+def test_an_outcome_reported_by_a_parallel_turn_is_not_reported_again(
+    repository: RetailRepository, owner: str, evicted: bool
+) -> None:
+    store_id, sku = seed(repository)
+    principal = Principal(owner, ActorRole.MANAGER)
+    requested, finish = Event(), Event()
+
+    def reply(question: str, results: Sequence[ToolExecutionResult]) -> AgentTurn:
+        if question != "slow":
+            return answer("ok")
+        if not results:
+            return price_change(store_id, sku, "2.99")
+        requested.set()
+        assert finish.wait(timeout=10)
+        return answer("asked")
+
+    conversations = ConversationStore(repository, maximum_conversations_per_owner=1)
+    service = chat_service(repository, _StubModel(reply), conversations)
+    conversation_id = service.chat("hi", principal=principal).conversation_id
+
+    def chat(message: str):
+        return service.chat(message, principal=principal, conversation_id=conversation_id)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        slow = executor.submit(chat, "slow")
+        try:
+            assert requested.wait(timeout=10)
+            [approval_id] = conversations.open(conversation_id, owner).pending_approval_ids
+            if evicted:
+                conversations.open(None, owner)
+            ToolGateway(repository).decide_and_execute(
+                approval_id,
+                approved=False,
+                actor_id="pricing-1",
+                actor_role=ActorRole.PRICING_LEAD,
+            )
+            if not evicted:
+                assert len(chat("fast").approval_updates) == 1
+        finally:
+            finish.set()
+        slow.result(timeout=30)
+
+    # Nobody reported it when the conversation was evicted, so restoring it must not lose it.
+    assert len(chat("next").approval_updates) == (1 if evicted else 0)
+    assert chat("last").approval_updates == ()
+
+
+def test_asking_again_for_a_decided_change_keeps_reporting_its_outcome(
+    repository: RetailRepository, owner: str
+) -> None:
+    store_id, sku = seed(repository)
+    model = _StubModel(
+        lambda question, results: (
+            answer("asked")
+            if results or "next" in question
+            else price_change(store_id, sku, "2.99")
+        )
+    )
+    service = chat_service(repository, model)
+    principal = Principal(owner, ActorRole.MANAGER)
+    first = service.chat("ask", principal=principal)
+    [pending] = first.pending_approvals
+    ToolGateway(repository).decide_and_execute(
+        pending.approval_id,
+        approved=False,
+        actor_id="pricing-1",
+        actor_role=ActorRole.PRICING_LEAD,
+    )
+
+    def chat(message: str) -> int:
+        result = service.chat(
+            message, principal=principal, conversation_id=first.conversation_id
+        )
+        return len(result.approval_updates)
+
+    # The same change maps to the same approval, so the second request finds it rejected.
+    assert [chat("ask again"), chat("next"), chat("next")] == [1, 1, 0]
+
+
+@pytest.mark.parametrize("failing", ["track", "record", "both", "pending"])
+def test_a_storage_failure_does_not_discard_the_reply(
+    repository: RetailRepository,
+    owner: str,
+    failing: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store_id, sku = seed(repository)
+    principal = Principal(owner, ActorRole.MANAGER)
+    price = "2.99"
+    model = _StubModel(
+        lambda question, results: (
+            answer("asked") if results or question == "next" else price_change(store_id, sku, price)
+        )
+    )
+    service = chat_service(repository, model)
+    first = service.chat("secret one", principal=principal)
+    price = "3.99"
+    update, get = repository.update_conversation, repository.get_approval
+    saves = 0
+    recorded = False
+
+    def update_conversation(
+        conversation: Conversation, change: Callable[[Conversation], Conversation]
+    ) -> Conversation:
+        nonlocal saves, recorded
+        saves += 1
+        step = "track" if saves == 1 else "record"
+        if failing in (step, "both"):
+            raise StorageUnavailableError("down")
+        result = update(conversation, change)
+        recorded = step == "record"
+        return result
+
+    def get_approval(approval_id: str):
+        if failing == "both" and saves or failing == "pending" and recorded:
+            raise StorageUnavailableError("down")
+        return get(approval_id)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(repository, "update_conversation", update_conversation)
+        patch.setattr(repository, "get_approval", get_approval)
+        second = service.chat(
+            "secret two", principal=principal, conversation_id=first.conversation_id
+        )
+
+    assert saves == 2
+    assert second.status is ChatStatus.NEEDS_APPROVAL
+    assert second.message == "asked"
+    # Complete either way: the approval from the first turn and the one from this turn.
+    assert [("2.99" in item.summary, item.approver_roles) for item in second.pending_approvals] == [
+        (True, ("admin", "pricing_lead")),
+        (False, ("admin", "pricing_lead")),
+    ]
+    not_saved = failing in ("record", "both")
+    assert ("could not be saved" in (second.notice or "")) is not_saved
+    assert "copilot_conversation_storage_failed" in caplog.text
+    assert "secret" not in caplog.text
+
+    # The conversation stays usable, and only an approval that was never saved is unknown to it.
+    after = service.chat("next", principal=principal, conversation_id=first.conversation_id)
+    assert after.status is not ChatStatus.FAILED
+    assert len(after.pending_approvals) == (1 if failing == "both" else 2)
+    assert ("secret two" in model.histories[-1]) is not not_saved
+
+
+def test_the_not_saved_notice_is_added_to_the_mode_notice(
+    repository: RetailRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(*_: object) -> Conversation:
+        raise StorageUnavailableError("down")
+
+    monkeypatch.setattr(repository, "update_conversation", fail)
+    service = chat_service(repository, _StubModel(lambda question, results: answer("unused")))
+
+    notice = service.chat("hi", principal=None).notice or ""
+
+    assert notice.startswith("Answering from the operating procedures only.")
+    assert "could not be saved" in notice
+
+
+def test_a_programming_error_while_saving_is_not_hidden(
+    repository: RetailRepository, owner: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(*_: object) -> Conversation:
+        raise TypeError("bug")
+
+    monkeypatch.setattr(repository, "update_conversation", fail)
+    service = chat_service(repository, _StubModel(lambda question, results: answer("hello")))
+
+    with pytest.raises(TypeError):
+        service.chat("hi", principal=Principal(owner, ActorRole.MANAGER))
+
+
+@requires_postgres
+@pytest.mark.parametrize("tool", ["create_work_order", "set_price"])
+def test_a_lost_database_connection_after_a_write_still_answers(owner: str, tool: str) -> None:
+    assert DATABASE_URL is not None
+    sessions = build_session_factory(DATABASE_URL)
+    engine = sessions.kw["bind"]
+    repository = PostgresRetailRepository(sessions)
+    store_id, sku = seed(repository)
+    killer = create_engine(engine.url)
+    kills = 0
+    model_started = False
+
+    def kill_connection(connection, cursor, statement, parameters, context, executemany) -> None:
+        del cursor, parameters, context, executemany
+        nonlocal kills
+        if model_started and "INSERT INTO copilot_conversations" in statement:
+            kills += 1
+            pid = connection.connection.driver_connection.info.backend_pid
+            with killer.connect() as other:
+                other.execute(text("SELECT pg_terminate_backend(:pid, 5000)"), {"pid": pid})
+
+    event.listen(engine, "before_cursor_execute", kill_connection)
+
+    def reply(question: str, results: Sequence[ToolExecutionResult]) -> AgentTurn:
+        del question
+        nonlocal model_started
+        model_started = True
+        if results:
+            return answer("done")
+        if tool == "set_price":
+            return price_change(store_id, sku, "2.99")
+        arguments: dict[str, object] = {
+            "store_id": store_id,
+            "category": "refrigeration",
+            "priority": "high",
+            "summary": "warm case",
+        }
+        return AgentTurn(tool_calls=(ToolInvocation("call-1", tool, arguments),))
+
+    client = TestClient(
+        create_app(
+            repository,
+            agent_model=_StubModel(reply),
+            authenticator=ApiKeyAuthenticator({"manager": Principal(owner, ActorRole.MANAGER)}),
+        )
+    )
+    response = client.post(
+        "/copilot/chat", json={"message": "do it"}, headers={"X-API-Key": "manager"}
+    )
+
+    assert response.status_code == 200
+    assert "could not be saved" in response.json()["notice"]
+    assert kills == (2 if tool == "set_price" else 1)
+    assert len(response.json()["pending_approvals"]) == (1 if tool == "set_price" else 0)
+    written = (
+        select(func.count())
+        .select_from(ApprovalRequestRow)
+        .where(ApprovalRequestRow.arguments["store_id"].astext == store_id)
+        if tool == "set_price"
+        else select(func.count()).select_from(WorkOrderRow).where(WorkOrderRow.store_id == store_id)
+    )
+    with sessions() as session:
+        assert session.scalar(written) == 1
 
 
 @requires_postgres

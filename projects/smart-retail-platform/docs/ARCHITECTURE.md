@@ -69,6 +69,9 @@ flowchart LR
 - A requested approval is saved as soon as the tool call returns, and a decision stays listed as
   unreported until the turn that reports it is saved. If the API dies mid-turn, the next turn
   reports the decision again rather than losing it.
+- If the database fails while a finished turn is being saved, the reply is still returned, with a
+  `notice` that it was not saved, because the turn may already have made a change. The
+  `conversation_id` stays usable; it only lacks that turn.
 
 ## Runtime paths
 
