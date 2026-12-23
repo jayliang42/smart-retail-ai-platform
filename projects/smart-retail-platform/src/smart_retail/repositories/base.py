@@ -1,6 +1,7 @@
 """Persistence boundary for retail operations and analytics results."""
 
 from collections.abc import Sequence
+from datetime import datetime
 from typing import Protocol
 
 from smart_retail.analytics.anomalies import InventoryAnomalyResult
@@ -18,6 +19,7 @@ from smart_retail.domain import (
     InventorySnapshot,
     OperationAuditEvent,
     PriceChange,
+    PriceHistory,
     PriceRecord,
     Sku,
     Store,
@@ -79,6 +81,27 @@ class RetailRepository(Protocol):
     def set_price(self, change: PriceChange) -> PriceRecord: ...
 
     def get_price(self, store_id: str, sku: str) -> PriceRecord | None: ...
+
+    def list_recent_price_histories(
+        self,
+        *,
+        changed_since: datetime,
+        store_id: str | None,
+        after_sku: str | None,
+        sku_limit: int,
+        points_per_price: int,
+    ) -> list[PriceHistory]:
+        """Histories for one page of SKUs whose price was set at or after ``changed_since``.
+
+        ``store_id`` limits which store's changes select a SKU, but every store that sells a
+        selected SKU is returned, so callers can compare stores. Pages and results are ordered
+        by SKU, then store, in code-point order; pass the last SKU as ``after_sku`` to continue.
+        """
+        ...
+
+    def count_store_currencies(self, store_id: str | None) -> dict[str, dict[str, int]]:
+        """How many current prices each store has in each currency."""
+        ...
 
     def create_work_order(self, request: WorkOrderRequest) -> WorkOrder: ...
 

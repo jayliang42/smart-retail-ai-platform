@@ -255,9 +255,10 @@ _TOOL_METADATA = {
         ToolRisk.READ,
     ),
     "review_store_health": (
-        "Run the store patrol: check device readings against the refrigeration manual and "
-        "return prioritised findings (P0 most urgent), each with options and a recommended "
-        "choice. Use it for questions like 'what needs attention?'.",
+        "Run the store patrol: check device readings against the refrigeration manual, the "
+        "latest inventory signals and recent price changes (abrupt, far from other stores or "
+        "in an unexpected currency), and return prioritised findings (P0 most urgent), each with "
+        "options and a recommended choice. Use it for questions like 'what needs attention?'.",
         ToolRisk.READ,
     ),
     "get_work_order": ("Read a work order by ticket ID.", ToolRisk.READ),
@@ -625,7 +626,7 @@ class ToolGateway:
                         "Present the recommended option and why. Do not act on an option "
                         "until the user chooses it."
                         if findings
-                        else "No issues found in the checked devices."
+                        else "No issues found in the checked devices, inventory signals and prices."
                     ),
                 }
             )

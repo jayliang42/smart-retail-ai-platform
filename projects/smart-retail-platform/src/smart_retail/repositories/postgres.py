@@ -44,6 +44,8 @@ from smart_retail.domain import (
     InventorySnapshot,
     OperationAuditEvent,
     PriceChange,
+    PriceHistory,
+    PricePoint,
     PriceRecord,
     Sku,
     Store,
@@ -680,6 +682,100 @@ class PostgresRetailRepository:
         with self._sessions() as session:
             row = session.get(PriceRow, (store_id, sku))
             return _price_record(row) if row else None
+
+    def list_recent_price_histories(
+        self,
+        *,
+        changed_since: datetime,
+        store_id: str | None,
+        after_sku: str | None,
+        sku_limit: int,
+        points_per_price: int,
+    ) -> list[PriceHistory]:
+        # Collation "C" is code-point order, the same order Python uses.
+        # A price without a recorded change has no history; skipping it keeps pages full.
+        recorded = select(PriceChangeRow.request_id).where(PriceChangeRow.sku == PriceRow.sku)
+        recent = (
+            select(PriceRow.sku)
+            .where(PriceRow.updated_at >= changed_since, recorded.exists())
+            .distinct()
+        )
+        if store_id is not None:
+            recent = recent.where(PriceRow.store_id == store_id)
+        if after_sku is not None:
+            recent = recent.where(PriceRow.sku.collate("C") > after_sku)
+        candidates = recent.subquery()
+        selected = select(candidates.c.sku).order_by(candidates.c.sku.collate("C")).limit(sku_limit)
+
+        price = (PriceChangeRow.store_id, PriceChangeRow.sku)
+        oldest_first = (PriceChangeRow.created_at, PriceChangeRow.request_id.collate("C"))
+        changes = (
+            select(
+                *PriceChangeRow.__table__.columns,
+                func.lag(PriceChangeRow.new_price)
+                .over(partition_by=price, order_by=oldest_first)
+                .label("earlier_price"),
+                func.lag(PriceChangeRow.currency)
+                .over(partition_by=price, order_by=oldest_first)
+                .label("earlier_currency"),
+            )
+            .where(PriceChangeRow.sku.in_(selected))
+            .subquery()
+        )
+        moves = (
+            select(
+                changes,
+                func.row_number()
+                .over(
+                    partition_by=(changes.c.store_id, changes.c.sku),
+                    order_by=(
+                        changes.c.created_at.desc(),
+                        changes.c.request_id.collate("C").desc(),
+                    ),
+                )
+                .label("position"),
+            )
+            .where(
+                or_(
+                    changes.c.earlier_price.is_(None),
+                    changes.c.earlier_price != changes.c.new_price,
+                    changes.c.earlier_currency != changes.c.currency,
+                )
+            )
+            .subquery()
+        )
+        statement = (
+            select(moves)
+            .where(moves.c.position <= points_per_price)
+            .order_by(moves.c.sku.collate("C"), moves.c.store_id.collate("C"), moves.c.position)
+        )
+        points: dict[tuple[str, str], list[PricePoint]] = {}
+        with self._sessions() as session:
+            for row in session.execute(statement):
+                points.setdefault((row.store_id, row.sku), []).append(
+                    PricePoint(
+                        request_id=row.request_id,
+                        amount=row.new_price,
+                        currency=row.currency,
+                        reason=row.reason,
+                        created_at=row.created_at,
+                    )
+                )
+        return [
+            PriceHistory(store, sku, tuple(history)) for (store, sku), history in points.items()
+        ]
+
+    def count_store_currencies(self, store_id: str | None) -> dict[str, dict[str, int]]:
+        statement = select(PriceRow.store_id, PriceRow.currency, func.count()).group_by(
+            PriceRow.store_id, PriceRow.currency
+        )
+        if store_id is not None:
+            statement = statement.where(PriceRow.store_id == store_id)
+        counts: dict[str, dict[str, int]] = {}
+        with self._sessions() as session:
+            for store, currency, count in session.execute(statement):
+                counts.setdefault(store, {})[currency] = count
+        return counts
 
     def create_work_order(self, request: WorkOrderRequest) -> WorkOrder:
         with self._sessions() as session, session.begin():

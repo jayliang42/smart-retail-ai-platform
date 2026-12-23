@@ -19,6 +19,8 @@ from smart_retail.domain.inventory import (
 )
 from smart_retail.domain.operations import (
     PriceChange,
+    PriceHistory,
+    PricePoint,
     PriceRecord,
     WorkOrder,
     WorkOrderPriority,
@@ -42,6 +44,8 @@ __all__ = [
     "InventoryWouldBecomeNegativeError",
     "OperationAuditEvent",
     "PriceChange",
+    "PriceHistory",
+    "PricePoint",
     "PriceRecord",
     "Sku",
     "Store",

@@ -12,7 +12,7 @@ flowchart LR
 
     API --> Chat["/copilot/chat: conversation + status"]
     Chat --> Copilot["Copilot service / bounded AgentRunner"]
-    Patrol["Store patrol: manual-based P0/P1/P2 rules"] --> Repo
+    Patrol["Store patrol: P0/P1/P2 rules for devices, inventory and prices"] --> Repo
     API --> Inbox["/copilot/inbox: findings + approvals by role"]
     Inbox --> Patrol
     Cron["smart-retail-patrol (cron)"] --> Patrol

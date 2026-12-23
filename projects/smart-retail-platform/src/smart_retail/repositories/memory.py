@@ -21,6 +21,8 @@ from smart_retail.domain import (
     InventorySnapshot,
     OperationAuditEvent,
     PriceChange,
+    PriceHistory,
+    PricePoint,
     PriceRecord,
     Sku,
     Store,
@@ -253,6 +255,60 @@ class InMemoryRetailRepository:
     def get_price(self, store_id: str, sku: str) -> PriceRecord | None:
         with self._lock:
             return self._prices.get((store_id, sku))
+
+    def list_recent_price_histories(
+        self,
+        *,
+        changed_since: datetime,
+        store_id: str | None,
+        after_sku: str | None,
+        sku_limit: int,
+        points_per_price: int,
+    ) -> list[PriceHistory]:
+        with self._lock:
+            recent = {
+                record.sku
+                for record in self._prices.values()
+                if record.updated_at >= changed_since
+                and (store_id is None or record.store_id == store_id)
+                and (after_sku is None or record.sku > after_sku)
+            }
+            selected = set(sorted(recent)[:sku_limit])
+            changes = [
+                item for item in self._price_changes.values() if item.change.sku in selected
+            ]
+        changes.sort(key=lambda item: (item.record.updated_at, item.change.request_id))
+        points: dict[tuple[str, str], list[PricePoint]] = {}
+        for item in changes:
+            change = item.change
+            history = points.setdefault((change.sku, change.store_id), [])
+            if history and (history[-1].amount, history[-1].currency) == (
+                change.new_price,
+                change.currency,
+            ):
+                continue
+            history.append(
+                PricePoint(
+                    request_id=change.request_id,
+                    amount=change.new_price,
+                    currency=change.currency,
+                    reason=change.reason,
+                    created_at=item.record.updated_at,
+                )
+            )
+        return [
+            PriceHistory(store, sku, tuple(reversed(history[-points_per_price:])))
+            for (sku, store), history in sorted(points.items())
+        ]
+
+    def count_store_currencies(self, store_id: str | None) -> dict[str, dict[str, int]]:
+        counts: dict[str, dict[str, int]] = {}
+        with self._lock:
+            for record in self._prices.values():
+                if store_id is None or record.store_id == store_id:
+                    store_counts = counts.setdefault(record.store_id, {})
+                    store_counts[record.currency] = store_counts.get(record.currency, 0) + 1
+        return counts
 
     def create_work_order(self, request: WorkOrderRequest) -> WorkOrder:
         with self._lock:

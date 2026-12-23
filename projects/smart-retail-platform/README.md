@@ -71,7 +71,10 @@ P0 Dairy case (sensor-1) at store-1 has been above 5°C for 16 minutes
 - `GET /copilot/inbox` shows what needs you now: patrol findings (P0 most urgent), each with
   options, a recommended choice and the reason, plus approvals for your role. The patrol checks
   refrigeration devices and, when an analytics run exists, the newest stockout, low-coverage and
-  demand-spike signals from the latest run.
+  demand-spike signals from the latest run. It also checks prices changed in the last 14 days:
+  P1 for an unexpected currency or a price at least 5 times away from the store's earlier price or
+  from the median of at least 3 other stores, P2 for more than double or less than half. The
+  thresholds are patrol defaults, not SOP rules, and the patrol never changes a price itself.
 - `smart-retail-patrol --fail-on-p0` runs the same patrol from cron and exits 2 on a P0. Add
   `--notify-url` (or `SMART_RETAIL_PATROL_WEBHOOK_URL`) to post new findings to a Slack-style
   incoming webhook, `--notify-min-priority P1` to include P1, and `--state-file` (or

@@ -14,7 +14,7 @@ import pytest
 from smart_retail.analytics.batch import build_inventory_intelligence_batch
 from smart_retail.analytics.data_quality import load_daily_metrics
 from smart_retail.copilot.tools import ToolGateway, ToolInvocation, ToolStatus
-from smart_retail.copilot.triage import triage_stores
+from smart_retail.copilot.triage import Priority, TriageFinding, triage_stores
 from smart_retail.domain import (
     ActorRole,
     ApprovalStatus,
@@ -24,12 +24,15 @@ from smart_retail.domain import (
     DeviceType,
     InventoryAdjustment,
     PriceChange,
+    PriceHistory,
     Sku,
     Store,
 )
 from smart_retail.knowledge.chunking import create_knowledge_chunks
 from smart_retail.knowledge.embedding import HashingEmbeddingProvider
 from smart_retail.knowledge.models import KnowledgeSource
+from smart_retail.repositories.base import RetailRepository
+from smart_retail.repositories.memory import InMemoryRetailRepository
 from smart_retail.repositories.postgres import (
     PostgresRetailRepository,
     build_session_factory,
@@ -266,7 +269,7 @@ def test_postgres_latest_analytics_run_feeds_the_inventory_patrol() -> None:
     newest = replace(batch.run, created_at=datetime.now(UTC) + timedelta(days=1))
 
     repository.save_analytics_run(newest, batch.anomalies, batch.forecasts)
-    findings = triage_stores(repository, include_inventory=True)
+    findings = triage_stores(repository, include_inventory=True, include_prices=False)
 
     assert repository.latest_analytics_run() == newest
     assert all(
@@ -274,6 +277,85 @@ def test_postgres_latest_analytics_run_feeds_the_inventory_patrol() -> None:
         for finding in findings
         if finding.sku is not None
     )
+
+
+def test_postgres_price_patrol_matches_the_memory_repository() -> None:
+    assert DATABASE_URL is not None
+    suffix = uuid4().hex[:12]
+    postgres = PostgresRetailRepository(build_session_factory(DATABASE_URL))
+    memory = InMemoryRetailRepository()
+    started = datetime.now(UTC) - timedelta(minutes=1)
+    # Mixed case and punctuation sort differently in most database locales than in Python.
+    stores = [f"{prefix}-{suffix}" for prefix in ("B", "a", "a_1", "a-2")]
+    skus = [f"{prefix}-{suffix}" for prefix in ("Milk", "eggs", "bread_1", "bread-2")]
+    changes = [
+        PriceChange(f"{store}/{sku}/base", store, sku, Decimal("3.49"), "launch")
+        for store in stores
+        for sku in skus
+    ]
+    changes += [
+        PriceChange(f"r1-{suffix}", stores[0], skus[0], Decimal("34.90"), "typo"),
+        PriceChange(f"r2-{suffix}", stores[0], skus[0], Decimal("34.9"), "sent again"),
+        PriceChange(f"r3-{suffix}", stores[1], skus[1], Decimal("34.90"), "typo"),
+        PriceChange(f"r4-{suffix}", stores[1], skus[1], Decimal("3.49"), "corrected"),
+        PriceChange(f"r5-{suffix}", stores[2], skus[2], Decimal("3.49"), "abroad", "EUR"),
+    ]
+    for repository in (postgres, memory):
+        for store in stores:
+            repository.create_store(Store(store, store))
+        for sku in skus:
+            repository.create_sku(Sku(sku, sku))
+        for change in changes:
+            repository.set_price(change)
+
+    def shape(
+        repository: RetailRepository, store_id: str | None, page: int, points: int
+    ) -> list[tuple[str, str, list[tuple[str, Decimal, str, str]]]]:
+        found: list[PriceHistory] = []
+        after_sku: str | None = None
+        while histories := repository.list_recent_price_histories(
+            changed_since=started,
+            store_id=store_id,
+            after_sku=after_sku,
+            sku_limit=page,
+            points_per_price=points,
+        ):
+            assert len({history.sku for history in histories}) <= page
+            found += [history for history in histories if history.sku in skus]
+            after_sku = histories[-1].sku
+        return [
+            (
+                history.store_id,
+                history.sku,
+                [(p.request_id, p.amount, p.currency, p.reason) for p in history.points],
+            )
+            for history in found
+        ]
+
+    for store_id in (stores[0], None):
+        for page, points in ((500, 10), (3, 1)):
+            expected = shape(memory, store_id, page, points)
+            assert len(expected) == 16
+            assert shape(postgres, store_id, page, points) == expected
+    future = datetime.now(UTC) + timedelta(days=1)
+    assert not postgres.list_recent_price_histories(
+        changed_since=future, store_id=None, after_sku=None, sku_limit=5, points_per_price=5
+    )
+    for store in stores:
+        assert postgres.count_store_currencies(store) == memory.count_store_currencies(store)
+
+    def findings(repository: RetailRepository) -> list[TriageFinding]:
+        return [
+            replace(finding, detail="")  # The detail holds the time of the write.
+            for store in stores
+            for finding in triage_stores(repository, store_id=store, include_inventory=False)
+        ]
+
+    assert findings(postgres) == findings(memory)
+    assert [(f.store_id, f.sku, f.priority) for f in findings(postgres)] == [
+        (stores[0], skus[0], Priority.P1),
+        (stores[2], skus[2], Priority.P1),
+    ]
 
 
 def test_postgres_knowledge_source_is_idempotent_and_searchable() -> None:

@@ -161,7 +161,7 @@ def chat_main(argv: Sequence[str] | None = None) -> int:
 
 def format_findings(findings: Sequence[TriageFinding]) -> str:
     if not findings:
-        return "No findings: every checked device and inventory signal looks normal."
+        return "No findings: every checked device, inventory signal and price looks normal."
     lines: list[str] = []
     for finding in findings:
         lines.append(f"{finding.priority.value} {finding.title}")

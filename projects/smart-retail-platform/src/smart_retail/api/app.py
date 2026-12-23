@@ -706,8 +706,9 @@ def create_app(
         tags=["copilot"],
         summary="What needs me now",
         description=(
-            "Store patrol findings (P0 most urgent) plus the pending approvals the caller's "
-            "role can decide. Each finding carries options, a recommended choice and why."
+            "Store patrol findings on devices, inventory and prices (P0 most urgent) plus the "
+            "pending approvals the caller's role can decide. Each finding carries options, a "
+            "recommended choice and why."
         ),
     )
     def get_inbox(

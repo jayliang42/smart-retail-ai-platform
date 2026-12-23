@@ -44,6 +44,30 @@ class PriceRecord:
     updated_at: datetime
 
 
+@dataclass(frozen=True, slots=True)
+class PricePoint:
+    """A price a store actually moved to, and the change request that set it."""
+
+    request_id: str
+    amount: Decimal
+    currency: str
+    reason: str
+    created_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class PriceHistory:
+    """Newest-first price points for one store and SKU.
+
+    Requests that repeated the price already in force are left out, so ``points[0]`` is the
+    request that introduced the current price and neighbouring points always differ.
+    """
+
+    store_id: str
+    sku: str
+    points: tuple[PricePoint, ...]
+
+
 class WorkOrderPriority(StrEnum):
     LOW = "low"
     NORMAL = "normal"
