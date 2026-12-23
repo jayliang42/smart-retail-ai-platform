@@ -7,6 +7,10 @@ const KEY_STORAGE = "smart-retail-api-key";
 const CONVERSATION_STORAGE = "smart-retail-conversation";
 const INBOX_REFRESH_MS = 60000;
 
+let chatRequest = null; // AbortController of the chat turn in flight
+let inboxLoad = 0; // number of the newest inbox request; older answers are ignored
+let shownInbox = "[]"; // the items on screen, to skip redraws that change nothing
+
 const $ = (id) => document.getElementById(id);
 
 function apiKey() {
@@ -24,19 +28,31 @@ function element(tag, options = {}, children = []) {
   return node;
 }
 
-async function api(method, path, body) {
+function apiError(message, status) {
+  return Object.assign(new Error(message), { status });
+}
+
+async function api(method, path, body, signal) {
   const headers = { "content-type": "application/json" };
   const key = apiKey();
+  if (/[^\x00-\xff]/.test(key)) {
+    throw apiError("This API key has characters a key cannot contain. Check it and try again.", 401);
+  }
   if (key) headers["X-API-Key"] = key;
   const response = await fetch(path, {
     method,
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
+    signal,
+  }).catch(() => {
+    throw apiError("Could not reach the server. Check the connection and try again.");
   });
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
-    const detail = typeof payload.detail === "string" ? payload.detail : response.statusText;
-    throw new Error(`${response.status}: ${detail}`);
+    const detail = Array.isArray(payload.detail)
+      ? payload.detail.map((problem) => problem.msg).join("; ")
+      : payload.detail || response.statusText;
+    throw apiError(`${response.status}: ${detail}`, response.status);
   }
   return payload;
 }
@@ -53,25 +69,43 @@ function addMessage(kind, children) {
   return item;
 }
 
-function decisionButtons(approvalId, onDone) {
+function decisionOutcome(approval) {
+  if (approval.status === "executed") return "Approved and applied";
+  if (approval.status === "failed") return `Approved but not applied (${approval.error})`;
+  return approval.status === "rejected" ? "Rejected" : approval.status;
+}
+
+function decisionButtons(approvalId, summary, onDone) {
   const approve = element("button", { text: "Approve", type: "button" });
   const reject = element("button", { text: "Reject", type: "button", className: "danger" });
+  for (const button of [approve, reject]) {
+    button.setAttribute("aria-label", `${button.textContent}: ${summary}`);
+    button.dataset.decision = `${button.textContent} ${approvalId}`;
+  }
   const state = element("span", { className: "muted" });
+  state.setAttribute("role", "status");
   const decide = async (approved) => {
+    const key = apiKey();
     approve.disabled = true;
     reject.disabled = true;
     state.textContent = "Saving…";
+    let outcome;
     try {
-      const result = await api("POST", `/approvals/${encodeURIComponent(approvalId)}/decision`, {
-        approved,
-      });
-      state.textContent = result.error ? `${result.status}: ${result.error}` : result.status;
-      if (onDone) onDone();
+      outcome = decisionOutcome(
+        await api("POST", `/approvals/${encodeURIComponent(approvalId)}/decision`, { approved }),
+      );
     } catch (error) {
-      state.textContent = error.message;
-      approve.disabled = false;
-      reject.disabled = false;
+      if (error.status !== 409) {
+        state.textContent = error.message;
+        approve.disabled = false;
+        reject.disabled = false;
+        if (document.activeElement === document.body) (approved ? approve : reject).focus();
+        return;
+      }
+      outcome = `Already decided (${error.message})`;
     }
+    state.textContent = outcome;
+    if (apiKey() === key) onDone(outcome);
   };
   approve.addEventListener("click", () => decide(true));
   reject.addEventListener("click", () => decide(false));
@@ -104,7 +138,7 @@ function renderReply(reply) {
           className: "muted",
           text: `Waiting for: ${pending.approver_roles.join(", ")}`,
         }),
-        decisionButtons(pending.approval_id, loadInbox),
+        decisionButtons(pending.approval_id, pending.summary, () => loadInbox()),
       ]),
     );
   }
@@ -123,12 +157,39 @@ function renderReply(reply) {
   addMessage("assistant", parts);
 }
 
+function setInput(text) {
+  $("chat-input").value = text;
+  showLimit();
+}
+
+function showLimit() {
+  const input = $("chat-input");
+  $("chat-limit").textContent =
+    input.value.length >= input.maxLength
+      ? `A message can have ${input.maxLength} characters; anything after that was cut.`
+      : "";
+}
+
+function startOver() {
+  if (chatRequest) chatRequest.abort();
+  chatRequest = null;
+  sessionStorage.removeItem(CONVERSATION_STORAGE);
+  $("messages").replaceChildren();
+  $("send").disabled = false;
+}
+
+function addNote(text) {
+  addMessage("note", [element("div", { className: "muted", text })]);
+}
+
 async function sendMessage(event) {
   event.preventDefault();
   const input = $("chat-input");
   const message = input.value.trim();
-  if (!message) return;
-  input.value = "";
+  if (!message || chatRequest) return;
+  const request = new AbortController();
+  chatRequest = request;
+  setInput("");
   addMessage("user", [element("div", { text: message })]);
   const pending = addMessage("assistant", [element("div", { className: "muted", text: "Working…" })]);
   $("send").disabled = true;
@@ -137,25 +198,37 @@ async function sendMessage(event) {
     const conversation = sessionStorage.getItem(CONVERSATION_STORAGE);
     if (conversation) body.conversation_id = conversation;
     let reply;
+    let expired = false;
     try {
-      reply = await api("POST", "/copilot/chat", body);
+      reply = await api("POST", "/copilot/chat", body, request.signal);
     } catch (error) {
       // An expired or unknown conversation: start a new one and send again.
-      if (!conversation || !error.message.startsWith("404")) throw error;
+      if (!conversation || error.status !== 404 || chatRequest !== request) throw error;
       sessionStorage.removeItem(CONVERSATION_STORAGE);
       delete body.conversation_id;
-      reply = await api("POST", "/copilot/chat", body);
+      expired = true;
+      reply = await api("POST", "/copilot/chat", body, request.signal);
     }
+    if (chatRequest !== request) return;
     sessionStorage.setItem(CONVERSATION_STORAGE, reply.conversation_id);
     pending.remove();
+    if (expired) {
+      addNote("The earlier conversation has expired. This answer starts a new one without it.");
+    }
     renderReply(reply);
     if (reply.pending_approvals && reply.pending_approvals.length) loadInbox();
   } catch (error) {
+    if (chatRequest !== request) return;
     pending.remove();
     addMessage("error", [element("div", { text: error.message })]);
+    if (!input.value) setInput(message);
   } finally {
-    $("send").disabled = false;
-    input.focus();
+    // After startOver() the page belongs to a newer conversation; leave it alone.
+    if (chatRequest === request) {
+      chatRequest = null;
+      $("send").disabled = false;
+      if ([document.body, $("send")].includes(document.activeElement)) input.focus();
+    }
   }
 }
 
@@ -170,7 +243,15 @@ function renderInboxItem(item) {
     element("div", { className: "muted", text: item.detail }),
   ]);
   if (item.kind === "approval") {
-    card.append(decisionButtons(item.item_id, loadInbox));
+    card.append(
+      decisionButtons(item.item_id, item.title, (outcome) => {
+        const notice = $("inbox-notice");
+        notice.textContent = `${outcome}: ${item.title}`;
+        // The card is about to go away; keep keyboard focus in the inbox.
+        if (document.activeElement === document.body) notice.focus({ preventScroll: true });
+        loadInbox();
+      }),
+    );
     return card;
   }
   const options = element("ul");
@@ -190,17 +271,33 @@ function renderInboxItem(item) {
   return card;
 }
 
-async function loadInbox() {
+function showInboxItems(items) {
+  const next = JSON.stringify(items);
+  if (next === shownInbox) return;
+  shownInbox = next;
   const list = $("inbox-items");
+  const focused = list.contains(document.activeElement) && document.activeElement.dataset.decision;
+  list.replaceChildren(...items.map(renderInboxItem));
+  if (focused) {
+    const same = [...list.querySelectorAll("button")].find((b) => b.dataset.decision === focused);
+    (same || $("inbox-notice")).focus({ preventScroll: true });
+  }
+}
+
+async function loadInbox({ background = false } = {}) {
+  const load = ++inboxLoad;
   const state = $("inbox-state");
+  // Screen readers should not hear the check time every minute.
+  state.setAttribute("aria-live", background ? "off" : "polite");
   if (!apiKey()) {
-    list.replaceChildren();
+    showInboxItems([]);
     state.textContent = "Enter an API key to see patrol findings and approvals.";
     return;
   }
-  state.textContent = "Checking…";
+  if (!background) state.textContent = "Checking…";
   try {
     const inbox = await api("GET", "/copilot/inbox");
+    if (load !== inboxLoad) return;
     const counts = Object.entries(inbox.counts)
       .map(([priority, count]) => `${count} ${priority}`)
       .join(" · ");
@@ -208,9 +305,12 @@ async function loadInbox() {
     state.textContent = inbox.items.length
       ? `${counts}, checked ${checked}`
       : `Nothing needs you right now (checked ${checked}).`;
-    list.replaceChildren(...inbox.items.map(renderInboxItem));
+    showInboxItems(inbox.items);
   } catch (error) {
-    state.textContent = error.message;
+    if (load !== inboxLoad) return;
+    if (error.status === 401) showInboxItems([]);
+    const stale = shownInbox === "[]" ? "" : " Showing the last list loaded.";
+    state.textContent = error.message + stale;
   }
 }
 
@@ -224,26 +324,37 @@ function init() {
   $("key-form").addEventListener("submit", (event) => {
     event.preventDefault();
     const key = $("api-key").value.trim();
-    if (key) sessionStorage.setItem(KEY_STORAGE, key);
-    else sessionStorage.removeItem(KEY_STORAGE);
-    sessionStorage.removeItem(CONVERSATION_STORAGE);
-    showKeyState();
+    if (key !== apiKey()) {
+      if (key) sessionStorage.setItem(KEY_STORAGE, key);
+      else sessionStorage.removeItem(KEY_STORAGE);
+      // Another identity must not see, or appear to continue, what the last one saw.
+      startOver();
+      showInboxItems([]);
+      $("inbox-notice").textContent = "";
+      showKeyState();
+    }
     loadInbox();
   });
   $("chat-form").addEventListener("submit", sendMessage);
   $("chat-input").addEventListener("keydown", (event) => {
-    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    // Safari ends an IME composition before this event; keyCode 229 still marks it.
+    const composing = event.isComposing || event.keyCode === 229;
+    if (event.key === "Enter" && !event.shiftKey && !composing) {
       event.preventDefault();
       $("chat-form").requestSubmit();
     }
   });
-  $("new-conversation").addEventListener("click", () => {
-    sessionStorage.removeItem(CONVERSATION_STORAGE);
-    $("messages").replaceChildren();
-  });
-  $("refresh-inbox").addEventListener("click", loadInbox);
+  $("chat-input").addEventListener("input", showLimit);
+  $("new-conversation").addEventListener("click", startOver);
+  $("refresh-inbox").addEventListener("click", () => loadInbox());
+  if (sessionStorage.getItem(CONVERSATION_STORAGE)) {
+    addNote(
+      "Your earlier conversation continues here, but its messages are not shown. " +
+        "Choose New conversation to start fresh.",
+    );
+  }
   loadInbox();
-  setInterval(loadInbox, INBOX_REFRESH_MS);
+  setInterval(() => loadInbox({ background: true }), INBOX_REFRESH_MS);
 }
 
 init();

@@ -57,7 +57,9 @@ class ApiKeyAuthenticator:
     def authenticate(self, api_key: str | None) -> Principal | None:
         if api_key is None:
             return None
+        # compare_digest rejects str with non-ASCII characters, which a header can carry.
+        candidate = api_key.encode()
         for expected_key, principal in self._principals_by_key.items():
-            if hmac.compare_digest(api_key, expected_key):
+            if hmac.compare_digest(candidate, expected_key.encode()):
                 return principal
         return None

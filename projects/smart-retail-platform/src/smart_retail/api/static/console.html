@@ -14,7 +14,7 @@
       <label for="api-key">API key</label>
       <input id="api-key" type="password" placeholder="X-API-Key (optional for procedures)">
       <button type="submit">Use key</button>
-      <span id="key-state" class="muted"></span>
+      <span id="key-state" class="muted" role="status"></span>
     </form>
   </header>
   <main>
@@ -25,17 +25,19 @@
       </div>
       <ol id="messages" aria-live="polite"></ol>
       <form id="chat-form">
-        <textarea id="chat-input" rows="2" maxlength="2000"
+        <textarea id="chat-input" rows="2" maxlength="2000" aria-label="Message"
           placeholder="e.g. How much whole milk does the Loop store have? / 冷柜温度过高怎么办？"></textarea>
         <button type="submit" id="send">Send</button>
       </form>
+      <p id="chat-limit" class="muted" role="status"></p>
     </section>
     <aside id="inbox" aria-label="Needs you">
       <div class="section-head">
         <h2>Needs you</h2>
         <button id="refresh-inbox" type="button" class="secondary">Refresh</button>
       </div>
-      <p id="inbox-state" class="muted">Enter an API key to see patrol findings and approvals.</p>
+      <p id="inbox-state" class="muted" aria-live="polite">Enter an API key to see patrol findings and approvals.</p>
+      <p id="inbox-notice" role="status" tabindex="-1"></p>
       <ol id="inbox-items"></ol>
     </aside>
   </main>
